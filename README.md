@@ -24,7 +24,7 @@ What it does not do well: transparent, mirror-like or very thin objects; hollows
 | `pipeline/` | Video to `model.glb` and `metrics.json` |
 | `mat/` | Printable tracking mats and their generator |
 
-The pipeline picks sharp frames, finds the camera positions (COLMAP, or the tags on the mat), cuts the object out of every frame (IS-Net), carves a solid shape from the outlines, then simplifies it and bakes the texture. There are three presets: `fast`, `preview` and `detail`. On a Jetson Nano 4 GB a preview took 8 and 11 minutes for two test videos, and about 4 minutes on a mat.
+The pipeline picks sharp frames, finds the camera positions (COLMAP, or the tags on the mat), cuts the object out of every frame (IS-Net), carves a solid shape from the outlines, then simplifies it and bakes the texture. There are three presets: `fast`, `preview` and `detail`. On a Jetson Nano 4 GB a preview took 8 and 11 minutes for two test videos, and about 4 minutes on a mat. `fast` takes about half as long: 5 minutes 20 seconds instead of 11 minutes, and under 2 minutes on a mat.
 
 Phones register themselves on first start. Guests have daily limits, set at the top of `server/server.py`. `server/invite.py list` and `revoke` manage them.
 

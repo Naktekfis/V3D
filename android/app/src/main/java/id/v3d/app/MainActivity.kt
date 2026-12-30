@@ -723,7 +723,7 @@ class MainActivity : Activity() {
 
         3. Putaran kedua: angkat HP lebih tinggi supaya bagian atasnya ikut terlihat.
 
-        Punya alas cetak V3D? Tidak perlu berkeliling. Tahan HP di tempat, lalu putar alasnya pelan bersama bendanya, dua putaran. Di putaran kedua, angkat HP sedikit. Alas lain tidak bisa dipakai begini.
+        Punya alas cetak V3D? Tidak perlu berkeliling. Tahan HP di tempat, lalu putar alasnya pelan bersama bendanya. HP cukup di satu ketinggian: agak rendah, sampai sisi atas benda hanya terlihat tipis. Alas lain tidak bisa dipakai begini.
 
         Alas bermotif seperti koran membantu. Benda bening atau mengilap lebih sulit dibaca.
         """.trimIndent(), Choice("Mengerti", Choice.Kind.MAIN))

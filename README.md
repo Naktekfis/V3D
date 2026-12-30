@@ -12,7 +12,7 @@ Film an object with an Android phone and get a clean low-poly 3D model back. The
 4. Choose a mode: Kilat (fastest, simpler shape), Sedang (balanced) or Bagus (finest, slowest).
 5. Leave the rest to the app. Uploads wait for WiFi unless mobile data is allowed in the settings.
 
-A printed mat from [`mat/`](mat) is optional. With one of them under the object the app also shows its real size and volume; without a mat you only get the shape. With the mat you can also hold the phone still and turn the mat with the object on it. Print it at 100% and lay it completely flat. `v3d-alas-a4-potong-dua.pdf` holds two A4 mats on one A3 sheet, to be cut in half. The volume is that of the outer shape, so a cup counts as if it were full. Film the first loop low, almost level with the object, or a flat top comes out a little too tall.
+A printed mat from [`mat/`](mat) is optional. With one of them under the object the app also shows its real size and volume; without a mat you only get the shape. With the mat you can also hold the phone still and turn the mat with the object on it. Print it at 100% and lay it completely flat. `v3d-alas-a4-potong-dua.pdf` holds two A4 mats on one A3 sheet, to be cut in half. The volume is that of the outer shape, so a cup counts as if it were full. One height is enough: hold the phone low, about 15 to 25 degrees above the table, so the top of the object shows only as a thin strip.
 
 What it does not do well: transparent, mirror-like or very thin objects; hollows (a cup comes out solid); the side the object stands on.
 

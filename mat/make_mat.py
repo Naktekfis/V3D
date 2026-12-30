@@ -1,4 +1,7 @@
-"""Generate the printable A3 tracking mats, one vector PDF per design. Usage: make_mat.py [folder]"""
+"""Generate the printable tracking mats as vector PDFs for A3 paper. Usage: make_mat.py [folder]
+
+The two A4 designs share one A3 sheet, to be cut in half.
+"""
 import sys
 from pathlib import Path
 
@@ -7,15 +10,16 @@ import numpy as np
 
 MM = 72 / 25.4
 PAGE = (420.0, 297.0)
+HALF = (210.0, 297.0)
 TOP = 22.0
 FAMILY = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
 NOTE = "Cetak A3, skala 100% \\(Actual size\\), kertas doff, tanpa laminasi"
 
 
-def grid(first, cols, rows, tag, gap, skip=()):
+def grid(first, cols, rows, tag, gap, skip=(), page=PAGE, top=TOP):
     """Tag id -> (x, y, size) in millimetres from the top-left page corner."""
-    left = (PAGE[0] - cols * tag - (cols - 1) * gap) / 2
-    return {first + r * cols + c: (left + c * (tag + gap), TOP + r * (tag + gap), tag)
+    left = (page[0] - cols * tag - (cols - 1) * gap) / 2
+    return {first + r * cols + c: (left + c * (tag + gap), top + r * (tag + gap), tag)
             for r in range(rows) for c in range(cols) if (c, r) not in skip}
 
 
@@ -35,7 +39,13 @@ MATS = {
     "b-tag-rapat": grid(100, 13, 8, 24.0, 6.0),
     "c-papan-catur": CHESS_TAGS,
     "d-tekstur-acak": grid(500, 4, 3, 32.0, 72.0),
+    "a4-a-tengah-kosong": grid(204, 4, 5, 40.0, 10.0, {(c, r) for c in (1, 2) for r in (1, 2, 3)}, HALF, 14.0),
+    "a4-b-tag-rapat": grid(330, 6, 8, 26.0, 6.0, page=HALF, top=14.0),
 }
+
+
+def page_of(name):
+    return HALF if name.startswith("a4") else PAGE
 
 
 def speckle(tags):
@@ -55,7 +65,7 @@ def speckle(tags):
 
 
 def draw(name, tags):
-    ops = []
+    ops, small = [], page_of(name) == HALF
 
     def rect(x, y, w, h):
         ops.append(f"{x * MM:.3f} {(PAGE[1] - y - h) * MM:.3f} {w * MM:.3f} {h * MM:.3f} re f")
@@ -90,7 +100,10 @@ def draw(name, tags):
         tall = 4 if i % 5 == 0 else 2.5
         rect(left + i * 10 - (0.4 if i == 10 else 0), base - tall, 0.4, tall)
     text(left + 103, base + 0.6, "100 mm")
-    text(left + 135, base + 0.6, f"Vt3D {name[0].upper()}  \\267  {NOTE}")
+    if small:
+        text(left + 123, base + 0.6, f"Vt3D A4 {name[3].upper()}  \\267  Skala 100%")
+    else:
+        text(left + 135, base + 0.6, f"Vt3D {name[0].upper()}  \\267  {NOTE}")
     return "\n".join(ops).encode("latin-1")
 
 
@@ -114,5 +127,14 @@ def pdf(stream):
 
 if __name__ == "__main__":
     folder = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).parent)
+    halves = []
     for mat, tags in MATS.items():
-        (folder / f"vt3d-alas-{mat}.pdf").write_bytes(pdf(draw(mat, tags)))
+        if page_of(mat) == PAGE:
+            (folder / f"vt3d-alas-{mat}.pdf").write_bytes(pdf(draw(mat, tags)))
+        else:
+            halves.append(draw(mat, tags))
+    middle, high = HALF[0] * MM, PAGE[1] * MM
+    cut = f"q 0.6 G 0.5 w [6 4] 0 d {middle:.3f} 0 m {middle:.3f} {high:.3f} l S Q\n".encode()
+    left, right = halves
+    sheet = cut + left + f"\nq 1 0 0 1 {middle:.3f} 0 cm\n".encode() + right + b"\nQ"
+    (folder / "vt3d-alas-a4-potong-dua.pdf").write_bytes(pdf(sheet))

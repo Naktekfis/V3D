@@ -18,7 +18,7 @@ import mat
 import poses
 from frames import CaptureError
 from mat import MATS, find_tags, mat_poses
-from make_mat import FAMILY, PAGE, SQUARES
+from make_mat import FAMILY, PAGE, SQUARES, page_of
 
 SIZE, FOCAL, BEND, DENSITY = (720, 1280), 1050.0, np.array([0.06, 0, 0, 0, 0]), 5
 CAMERA = np.array([[FOCAL, 0, 359.5], [0, FOCAL, 639.5], [0, 0, 1]])
@@ -26,7 +26,7 @@ COUNT = 24
 
 
 def sheet(name):
-    page = np.full([round(side * DENSITY) for side in PAGE[::-1]], 255, np.uint8)
+    page = np.full([round(side * DENSITY) for side in page_of(name)[::-1]], 255, np.uint8)
 
     def put(x, y, side, picture):
         n = round(side * DENSITY)
@@ -42,9 +42,9 @@ def sheet(name):
     return page
 
 
-def photograph(page, i, rng):
+def photograph(page, i, rng, size=PAGE):
     turn, height = 2 * np.pi * i / COUNT, np.radians(38 + 14 * np.sin(1.7 * i))
-    middle = np.array([PAGE[0] / 2, -PAGE[1] / 2, 30])
+    middle = np.array([size[0] / 2, -size[1] / 2, 30])
     eye = middle + (430 + 60 * np.sin(i)) * np.array(
         [np.cos(turn) * np.cos(height), np.sin(turn) * np.cos(height), np.sin(height)])
     ahead = (middle - eye) / np.linalg.norm(middle - eye)
@@ -71,7 +71,7 @@ def test_mat(name):
         (work / "images").mkdir()
         eyes = {}
         for i in range(COUNT):
-            photo, eyes[f"{i:04}.jpg"] = photograph(page, i, rng)
+            photo, eyes[f"{i:04}.jpg"] = photograph(page, i, rng, page_of(name))
             cv2.imwrite(str(work / "images" / f"{i:04}.jpg"), photo)
         # Keep the undistorted photos as they were before the prints are painted over.
         (work / "printed").mkdir()

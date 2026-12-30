@@ -9,6 +9,8 @@ import numpy as np
 from frames import MIN_VIEWS, NEED_VIEWS, CaptureError
 from geometry import read_views
 
+PAIR_BASE = 2147483647  # COLMAP's pair_id is first image * this + second image.
+
 
 def command(work, args, pose_failure=False):
     log = work / "command.log"
@@ -71,6 +73,29 @@ def likely_pairs(features, ordered, partners=8):
     return sorted(pairs)
 
 
+def keep_shared_points(database, limit=600):
+    """Drop verified matches except those of the points that most pairs agree on.
+
+    Mapping time grows with the points, and a patterned table gives ten times what the poses need.
+    """
+    with sqlite3.connect(database) as db:
+        pairs = [(pair, np.frombuffer(data, np.uint32).reshape(-1, 2)) for pair, data in
+                 db.execute("SELECT pair_id, data FROM two_view_geometries WHERE rows > 0")]
+        seen = {image: np.zeros(rows, int) for image, rows in db.execute("SELECT image_id, rows FROM keypoints")}
+        for pair, matches in pairs:
+            for image, column in zip(divmod(pair, PAIR_BASE), matches.T):
+                seen[image][column] += 1
+        kept = {}
+        for image, count in seen.items():
+            kept[image] = np.zeros(len(count), bool)
+            kept[image][np.argsort(-count, kind="stable")[:limit]] = True
+        for pair, matches in pairs:
+            first, second = divmod(pair, PAIR_BASE)
+            matches = matches[kept[first][matches[:, 0]] & kept[second][matches[:, 1]]]
+            db.execute("UPDATE two_view_geometries SET rows = ?, data = ? WHERE pair_id = ?",
+                       (len(matches), matches.tobytes(), pair))
+
+
 def solve_poses(work, kind, count, settings):
     """Register the frames and write undistorted images. Returns the views."""
     command(work, [
@@ -94,6 +119,7 @@ def solve_poses(work, kind, count, settings):
         "--match_list_path", "pairs.txt", "--match_type", "pairs",
         "--SiftMatching.use_gpu", 0, "--SiftMatching.num_threads", settings.threads,
     ])
+    keep_shared_points(work / "features.sqlite")
     (work / "sparse").mkdir()
     command(work, [
         "colmap", "mapper", "--database_path", "features.sqlite", "--image_path", "images",

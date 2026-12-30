@@ -1008,6 +1008,20 @@ class MainActivity : Activity() {
 
         val panel = column().apply {
             gravity = Gravity.CENTER_HORIZONTAL
+            Measure.of(item.metrics)?.let { measure ->
+                addView(look.text(listOfNotNull(measure.size, measure.volume?.let { "sekitar $it".replace(' ', '\u00a0') }).joinToString(" · "), 17, theme.text, 600).apply {
+                    gravity = Gravity.CENTER
+                    minHeight = dp(48)
+                    setPadding(dp(12), dp(4), dp(12), dp(4))
+                    contentDescription = measure.details
+                    background = look.ripple(theme.text, null, 14)
+                    look.asButton(this)
+                    setOnClickListener {
+                        ask("Ukuran benda", measure.details + (if (measure.volume == null) "" else
+                            "\n\nVolume dihitung dari bentuk luar, jadi rongga seperti bagian dalam gelas ikut terhitung."), Choice("Tutup"))
+                    }
+                })
+            }
             val notes = notes(item)
             if (notes.isNotEmpty()) addView(look.text("Catatan: ${notes.first()}", 14).apply {
                 maxLines = 2

@@ -176,7 +176,7 @@ def test_likely_pairs():
         for partners in (1, 8):
             expected = reference(features, ordered, partners)
             assert (0, 4) in expected
-            assert poses.likely_pairs(features, ordered, partners) == expected
+            assert all(poses.likely_pairs(features, ordered, partners, threads) == expected for threads in (1, 4))
             with patch.object(np, "partition", side_effect=AssertionError("Partitioned all score rows")):
                 assert poses.likely_pairs(features, ordered, partners) == expected
 

@@ -3,6 +3,7 @@
 import sqlite3
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -44,7 +45,7 @@ def strongest_features(database, limit=500):
             yield name, values / np.maximum(np.linalg.norm(values, axis=1, keepdims=True), 1)
 
 
-def likely_pairs(features, ordered, partners=8):
+def likely_pairs(features, ordered, partners=8, threads=1):
     """Neighbours in time plus the images that look most alike.
 
     Several loops around an object meet the same side again, which a purely
@@ -52,7 +53,8 @@ def likely_pairs(features, ordered, partners=8):
     """
     count = len(features)
     alike = np.zeros((count, count), int)
-    for i in range(count):
+
+    def compare(i):
         for j in range(i + 1, count):
             if min(len(features[i]), len(features[j])) < 2:
                 continue
@@ -65,6 +67,9 @@ def likely_pairs(features, ordered, partners=8):
             second = scores[rows].max(axis=1)
             good = distance < 0.85 * np.sqrt(np.maximum(0, 2 - 2 * second))
             alike[i, j] = alike[j, i] = good.sum()
+
+    with ThreadPoolExecutor(threads) as workers:
+        list(workers.map(compare, range(count)))
     pairs = set()
     for i in range(count):
         best = [j for j in np.argsort(-alike[i], kind="stable")[:partners] if alike[i, j] >= 4]
@@ -110,7 +115,7 @@ def solve_poses(work, kind, count, settings):
     if not found:
         raise CaptureError("no_poses", NEED_VIEWS)
     names, features = zip(*found)
-    pairs = likely_pairs(features, kind == "video")
+    pairs = likely_pairs(features, kind == "video", threads=settings.threads)
     if not pairs:
         raise CaptureError("no_poses", NEED_VIEWS)
     (work / "pairs.txt").write_text("".join(f"{names[i]} {names[j]}\n" for i, j in pairs))

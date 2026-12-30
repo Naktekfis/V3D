@@ -24,6 +24,7 @@ import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import androidx.camera.core.TorchState
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -60,6 +61,7 @@ internal class CaptureSession(
     private val previewView: PreviewView,
     val type: String,
     private val update: (CaptureUi) -> Unit,
+    private val torch: (Boolean) -> Unit,
     private val complete: (Draft, String) -> Unit
 ) : LifecycleOwner {
     private val registry = LifecycleRegistry(this)
@@ -160,6 +162,9 @@ internal class CaptureSession(
             camera = provider.bindToLifecycle(this, selector, preview, image)
         }
         camera?.cameraControl?.setZoomRatio(1f)
+        if (camera?.cameraInfo?.hasFlashUnit() == true) {
+            camera?.cameraInfo?.torchState?.observe(this) { torch(it == TorchState.ON) }
+        }
         camera?.cameraInfo?.cameraState?.observe(this) { state ->
             if (state.error != null && !isBusy()) {
                 note = "Kamera sedang dipakai atau tidak tersedia."
@@ -202,6 +207,12 @@ internal class CaptureSession(
         preview?.targetRotation = rotation
         still?.targetRotation = rotation
         if (recording == null) movie?.targetRotation = rotation
+    }
+
+    /** Refused while capturing: exposure is locked, and a light change would show as seams in the texture. */
+    fun toggleTorch() {
+        val current = camera ?: return
+        if (!isBusy()) current.cameraControl.enableTorch(current.cameraInfo.torchState.value != TorchState.ON)
     }
 
     fun start() {

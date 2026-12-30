@@ -162,16 +162,16 @@ class MainActivity : Activity() {
         active = false
         capture?.pause()
         model?.onPause()
+        mascot?.pause()
         main.removeCallbacks(refresh)
         super.onPause()
     }
-        mascot?.pause()
 
     override fun onDestroy() {
+        mascot?.pause()
         capture?.close()
         io.shutdown()
         super.onDestroy()
-        mascot?.pause()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -222,13 +222,13 @@ class MainActivity : Activity() {
         if (active) model?.onPause()
         model = null
         modelContainer = null
-        detailStatus = null
-        detailControls = null
-        nameInput = null
         clearMascot()
         loadingPanel = null
         loadingLine = null
         loadingStage = null
+        detailStatus = null
+        detailControls = null
+        nameInput = null
         presetInput = null
         homeList = null
         captureBox = null
@@ -350,6 +350,11 @@ class MainActivity : Activity() {
                 .apply { if (key == "video") marginEnd = dp(4) })
         }
         content.addView(modes)
+        val flash = action("Flash: mati") { capture?.toggleTorch() }.apply { visibility = View.GONE }
+        content.addView(flash, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            gravity = Gravity.END
+            topMargin = dp(6)
+        })
         val live = PreviewView(this).apply {
             scaleType = PreviewView.ScaleType.FIT_CENTER
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
@@ -403,6 +408,7 @@ class MainActivity : Activity() {
             ring.show(state.turn, state.fast)
             start.isEnabled = state.canStart
             stop.isEnabled = state.canFinish
+            flash.isEnabled = !state.busy
             val finishing = state.canFinish && !state.canStart
             if (stop.tag != finishing) {
                 stop.tag = finishing
@@ -412,6 +418,10 @@ class MainActivity : Activity() {
             for (index in 0 until modes.childCount) {
                 modes.getChildAt(index).isEnabled = !state.busy && store.readDraft() == null
             }
+        }, { on ->
+            flash.visibility = View.VISIBLE
+            flash.text = if (on) "Flash: nyala" else "Flash: mati"
+            paint(flash, on)
         }) { completed, note ->
             if (page == "capture") showName(completed, note)
         }
@@ -542,6 +552,14 @@ class MainActivity : Activity() {
             reset("detail", item.name)
             selected = item.id
             val content = scroll()
+            loadingPanel = column().apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                visibility = View.GONE
+                loadingLine = text("", 20, bold = true).apply {
+                    gravity = Gravity.CENTER
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }.also { addView(it) }
+            }.also { content.addView(it) }
             detailStatus = text("", 20, bold = true).also { content.addView(it) }
             content.addView(text("${preset(item)} · ${size(item.total)}", 16, muted))
             detailControls = column().also { content.addView(it) }
@@ -552,17 +570,10 @@ class MainActivity : Activity() {
     private fun refreshDetail() {
         val id = selected ?: return
         val item = store.item(id) ?: return showHome()
+        refreshLoading(item)
         val state = label(item)
         val signature = "$state:${item.state}:${item.deleting}:${item.modelBytes}"
         if (signature == detailSignature) return
-            loadingPanel = column().apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                visibility = View.GONE
-                loadingLine = text("", 20, bold = true).apply {
-                    gravity = Gravity.CENTER
-                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                }.also { addView(it) }
-            }.also { content.addView(it) }
         detailSignature = signature
         detailStatus?.text = state
         val controls = detailControls ?: return
@@ -573,7 +584,6 @@ class MainActivity : Activity() {
         }
         if (item.state == "ready" && validModel(item)) controls.addView(action("Buka model", primary = true) { showModel(item) })
         if (item.state in listOf("failed", "server_error", "server_full")) {
-        refreshLoading(item)
             controls.addView(action("Rekam ulang", primary = item.state == "failed") { openCamera(item.type) })
         }
         if (item.state in listOf("blocked", "unconfigured")) {
@@ -587,19 +597,6 @@ class MainActivity : Activity() {
         controls.addView(action("Hapus objek") { askDelete(item) })
     }
 
-    private fun showModel(item: Item) {
-        reset("model", item.name)
-        selected = item.id
-        val content = scroll()
-        val frame = column()
-        modelContainer = frame
-        val status = text("", 15, danger).apply { visibility = View.GONE }
-        val display = ModelView(this, store.model(item.id), dark) {
-            status.text = it
-            status.visibility = View.VISIBLE
-        }
-        model = display
-        frame.addView(display, LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
     private fun refreshLoading(item: Item) {
         val panel = loadingPanel ?: return
         val stage = if (item.deleting) null else loadingMessage(item.state, item.stage, 0)
@@ -639,6 +636,19 @@ class MainActivity : Activity() {
         mascot = null
     }
 
+    private fun showModel(item: Item) {
+        reset("model", item.name)
+        selected = item.id
+        val content = scroll()
+        val frame = column()
+        modelContainer = frame
+        val status = text("", 15, danger).apply { visibility = View.GONE }
+        val display = ModelView(this, store.model(item.id), dark) {
+            status.text = it
+            status.visibility = View.VISIBLE
+        }
+        model = display
+        frame.addView(display, LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         content.addView(frame, LinearLayout.LayoutParams(MATCH_PARENT, dp(300)))
         updateModelHeight()
         if (!active) display.onPause()

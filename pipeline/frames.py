@@ -3,10 +3,12 @@
 import json
 import math
 import os
+import re
 import subprocess
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Timer
+from threading import Event, Timer
 
 import cv2
 import numpy as np
@@ -34,6 +36,9 @@ NEED_VIEWS = "Kelilingi benda sambil merekam dari dua ketinggian."
 NEED_SHARPNESS = "Rekam ulang dengan cahaya cukup, fokus terkunci, dan gerakan pelan."
 VIDEO_FORMATS = "mov,matroska,webm"
 VIDEO_CODECS = {"h264", "hevc", "vp8", "vp9", "av1", "mpeg4"}
+GST_LAUNCH = Path("/usr/bin/gst-launch-1.0")
+NVDEC_DEVICE = Path("/dev/nvhost-nvdec")
+NVDEC_TIMEOUT = 120
 
 
 @dataclass
@@ -53,7 +58,8 @@ def probe_video(source):
     command = [
         "ffprobe", "-v", "error", "-protocol_whitelist", "file",
         "-format_whitelist", VIDEO_FORMATS, "-max_alloc", str(128 << 20),
-        "-select_streams", "V:0", "-show_streams", "-show_entries", "format=duration",
+        "-select_streams", "V:0", "-show_streams",
+        "-show_entries", "format=duration,format_name:format_tags=major_brand",
         "-of", "json", "-i", str(source),
     ]
     try:
@@ -92,7 +98,7 @@ def probe_video(source):
         raise CaptureError("bad_input", "Rekam ulang dengan durasi paling lama tiga menit.")
     if abs(rotation) % 180:
         width, height = height, width
-    return width, height, duration
+    return width, height, duration, stream, meta["format"], rotation
 
 
 def describe(image):
@@ -153,41 +159,73 @@ def write_jpeg(path, image):
         raise OSError("Could not write a JPEG frame")
 
 
-def video_candidates(source, scratch, budget, edge, threads, compromises, video_quality=None):
-    width, height, duration = probe_video(source)
-    out_w, out_h = dimensions(width, height, edge)
-    if max(width, height) > edge:
-        compromises.append(f"Sisi panjang video diperkecil menjadi {edge} piksel.")
-    # Sample in presentation time before searching for the sharpest frame in
-    # each window, so variable frame rate does not skew the orbit coverage.
-    rate = min(24, max(4, math.ceil(4 * budget / duration)))
-    bins = min(3 * budget, max(1, int(duration * rate)))
-    options = [
-        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
-        "-protocol_whitelist", "file", "-format_whitelist", VIDEO_FORMATS,
-        "-max_alloc", str(128 << 20), "-threads", str(threads), "-err_detect", "explode",
-        "-i", str(source), "-map", "0:V:0", "-an", "-sn", "-dn",
-        "-filter_threads", str(threads), "-vf", f"fps={rate},scale={out_w}:{out_h},setsar=1",
-        "-frames:v", str(math.ceil(duration * rate) + 1), "-pix_fmt", "bgr24",
-        "-threads", "1", "-f", "rawvideo", "pipe:1",
+def nvdec_options(source, stream, container, rotation, rate, out_w, out_h):
+    parser = {"h264": "h264parse", "hevc": "h265parse"}.get(stream["codec_name"])
+    formats = container.get("format_name", "").split(",")
+    brand = container.get("tags", {}).get("major_brand", "").lower()
+    # Use the first video pad only when the selected video is the first stream.
+    # gst-launch reparses its arguments, so only interpolate a plain path.
+    if (not parser or "mov" not in formats or brand.startswith(("3g", "mj2", "mjp2"))
+            or stream.get("index") != 0
+            or stream.get("pix_fmt") not in {"yuv420p", "yuvj420p"}
+            or not re.fullmatch(r"[A-Za-z0-9_./-]+", str(source))
+            or not GST_LAUNCH.is_file() or not NVDEC_DEVICE.exists()):
+        return None
+    flip = {0: 0, 90: 1, 180: 2, 270: 3}[rotation % 360]
+    return [
+        str(GST_LAUNCH), "-q", "filesrc", f"location={source}", "!", "qtdemux", "name=demux",
+        "demux.video_0", "!", "queue", "!", parser, "!", "nvv4l2decoder", "!", "videorate", "!",
+        f"video/x-raw(memory:NVMM),framerate={rate}/1", "!", "nvvidconv",
+        f"flip-method={flip}", "interpolation-method=5", "!",
+        f"video/x-raw,width={out_w},height={out_h},format=BGRx", "!", "fdsink", "sync=false",
     ]
+
+
+def decode_candidates(options, log, scratch, out_w, out_h, bins, expected, measure_quality, *, nvdec=False):
     best = {}
-    size = out_w * out_h * 3
+    channels = 4 if nvdec else 3
+    size = out_w * out_h * channels
     total = dark = blurry = 0
-    with (scratch / "decoder.log").open("wb") as log, subprocess.Popen(
-        options, stdout=subprocess.PIPE, stderr=log
-    ) as process:
-        timer = Timer(420, process.kill)
+    with ExitStack() as resources:
+        if nvdec:
+            try:
+                read_fd, write_fd = os.pipe()
+                resources.callback(os.close, read_fd)
+                try:
+                    pixels = resources.enter_context(open(read_fd, "rb", closefd=False))
+                    # The NVIDIA plugin can print to stdout during decoding.
+                    process = resources.enter_context(subprocess.Popen(
+                        [*options, f"fd={write_fd}"], stdout=log, stderr=log, pass_fds=(write_fd,)
+                    ))
+                finally:
+                    os.close(write_fd)
+            except OSError as exc:
+                raise CaptureError("bad_input", BAD_VIDEO) from exc
+        else:
+            process = resources.enter_context(subprocess.Popen(
+                options, stdout=subprocess.PIPE, stderr=log
+            ))
+            pixels = process.stdout
+
+        expired = Event()
+
+        def stop_decoder():
+            expired.set()
+            process.kill()
+
+        timer = Timer(NVDEC_TIMEOUT if nvdec else 420, stop_decoder)
         timer.start()
         try:
-            while raw := process.stdout.read(size):
-                if len(raw) != size:
+            while raw := pixels.read(size):
+                if len(raw) != size or (nvdec and total + 1 > expected + 2):
                     raise CaptureError("bad_input", BAD_VIDEO)
-                index = min(bins - 1, int(total * bins / (duration * rate)))
+                index = min(bins - 1, int(total * bins / expected))
                 total += 1
-                image = np.frombuffer(raw, np.uint8).reshape(out_h, out_w, 3)
+                image = np.frombuffer(raw, np.uint8).reshape(out_h, out_w, channels)
+                if nvdec:
+                    image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
                 score, gray = describe(image)
-                if video_quality is not None:
+                if measure_quality:
                     # Sample across the frame so a dark object alone rarely dominates.
                     luma = gray[::8, ::8]
                     dark += np.count_nonzero(luma <= 55) >= 0.75 * luma.size
@@ -196,12 +234,50 @@ def video_candidates(source, scratch, budget, edge, threads, compromises, video_
                     path = scratch / f"clip{index:04}.jpg"
                     write_jpeg(path, image)
                     best[index] = (score, path)
-            if process.wait() != 0 or not total:
+            if process.wait() != 0 or not total or (nvdec and abs(total - expected) > 2):
                 raise CaptureError("bad_input", BAD_VIDEO)
         finally:
             timer.cancel()
+            timer.join()
             if process.poll() is None:
                 process.kill()
+        if nvdec and expired.is_set():
+            raise CaptureError("bad_input", BAD_VIDEO)
+    return best, total, dark, blurry
+
+
+def video_candidates(source, scratch, budget, edge, threads, compromises, video_quality=None):
+    width, height, duration, stream, container, rotation = probe_video(source)
+    out_w, out_h = dimensions(width, height, edge)
+    if max(width, height) > edge:
+        compromises.append(f"Sisi panjang video diperkecil menjadi {edge} piksel.")
+    # Sample in presentation time before searching for the sharpest frame in
+    # each window, so variable frame rate does not skew the orbit coverage.
+    rate = min(24, max(4, math.ceil(4 * budget / duration)))
+    expected = duration * rate
+    bins = min(3 * budget, max(1, int(expected)))
+    options = [
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
+        "-protocol_whitelist", "file", "-format_whitelist", VIDEO_FORMATS,
+        "-max_alloc", str(128 << 20), "-threads", str(threads), "-err_detect", "explode",
+        "-i", str(source), "-map", "0:V:0", "-an", "-sn", "-dn",
+        "-filter_threads", str(threads), "-vf", f"fps={rate},scale={out_w}:{out_h},setsar=1",
+        "-frames:v", str(math.ceil(expected) + 1), "-pix_fmt", "bgr24",
+        "-threads", "1", "-f", "rawvideo", "pipe:1",
+    ]
+    fast = nvdec_options(source, stream, container, rotation, rate, out_w, out_h)
+    with (scratch / "decoder.log").open("wb") as log:
+        args = (log, scratch, out_w, out_h, bins, expected, video_quality is not None)
+        decoded = None
+        if fast:
+            try:
+                decoded = decode_candidates(fast, *args, nvdec=True)
+            except CaptureError:
+                for path in scratch.glob("clip*.jpg"):
+                    path.unlink()
+        if decoded is None:
+            decoded = decode_candidates(options, *args)
+    best, total, dark, blurry = decoded
     if video_quality is not None:
         video_quality.low_light = dark >= 0.75 * total
         video_quality.frequent_blur = blurry >= 0.40 * total

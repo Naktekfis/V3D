@@ -32,6 +32,7 @@ for part in "${@:-all}"; do
         start measuring "$python" pipeline/tests/measuring.py
         start segmenter "$python" pipeline/tests/segmenter.py
         start nvdec "$python" pipeline/tests/nvdec.py
+        start parallel "$python" pipeline/tests/parallel.py
     fi
     if [[ $part == android || $part == all ]]; then
         start android android/gradlew -p android --console=plain --no-daemon testDebugUnitTest

@@ -2,6 +2,7 @@
 
 import math
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import cv2
@@ -183,7 +184,11 @@ def outside_votes(views, i, mask, points):
     band = 0.02 * max(size)
     left, right = (band * bool(np.any(line > 127)) for line in (mask[:, 0], mask[:, -1]))
     top, bottom = (band * bool(np.any(line > 127)) for line in (mask[0], mask[-1]))
-    seen = ((pixel > (left, top)) & (pixel < (size[0] - 1 - right, size[1] - 1 - bottom))).all(axis=1) & (depth > 0)
+    # Array bounds preserve the float64 comparison from the broadcast tuple bounds.
+    low = np.array([left, top])
+    high = np.array([size[0] - 1 - right, size[1] - 1 - bottom])
+    x, y = pixel.T
+    seen = (x > low[:1]) & (y > low[1:]) & (x < high[:1]) & (y < high[1:]) & (depth > 0)
     maps = np.pad(pixel, ((0, -len(pixel) % 1024), (0, 0))).reshape(-1, 1024, 2).astype(np.float32)
     inside = cv2.remap(mask, maps, None, cv2.INTER_LINEAR).ravel()[:len(pixel)]
     return np.where(seen, np.clip((127.5 - inside) / 116, 0, 1), 0).astype(np.float32), seen
@@ -220,11 +225,28 @@ def lone_cuts(votes, used, shape, kept):
             if nd.binary_erosion((kept & (votes[i] > 0.5)).reshape(shape), block).any()]
 
 
-def carve(views, masks, centre, up, radius, plane, resolution, tolerance, warnings, *, exact=False):
+def carve(views, masks, centre, up, radius, plane, resolution, tolerance, warnings, *,
+          exact=False, threads=1):
     """Soft-vote visual hull. Returns object-frame mesh, its frame and the used views.
 
     Exact poses and plane, as from a mat, let fewer photos decide the shape.
     """
+    threads = min(4, threads)
+
+    def run_workers(work, items, workers):
+        if workers <= 1:
+            for item in items:
+                work(item)
+            return
+        previous = cv2.getNumThreads()
+        cv2.setNumThreads(1)
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for _ in pool.map(work, items):
+                    pass
+        finally:
+            cv2.setNumThreads(previous)
+
     vertical = plane[0] if plane else up
     axes = level_axes(vertical, views.eyes - centre)
     ground = (plane[1] - centre @ vertical) if plane else -1.15 * radius
@@ -233,7 +255,13 @@ def carve(views, masks, centre, up, radius, plane, resolution, tolerance, warnin
     low = np.array([-reach, -reach, ground])
     shape = (64, 64, max(8, int(np.ceil((reach - ground) / step)) + 1))
     points = grid_points(axes, centre, low, shape, step)
-    votes, seen = map(np.array, zip(*(outside_votes(views, i, m, points) for i, m in enumerate(masks))))
+    votes = np.empty((len(masks), len(points)), np.float32)
+    seen = np.empty(votes.shape, bool)
+
+    def coarse_votes(i):
+        votes[i], seen[i] = outside_votes(views, i, masks[i], points)
+
+    run_workers(coarse_votes, range(len(masks)), threads)
     enough = seen.sum(axis=0) >= 0.25 * len(masks)
     # Drop the worst mask as long as it cuts away much of what the others agree on.
     used = np.arange(len(masks))
@@ -270,7 +298,8 @@ def carve(views, masks, centre, up, radius, plane, resolution, tolerance, warnin
                 visible += seen
             supported = (visible >= 0.75 * len(used)) & (outside < tolerance * visible)
             if supported.mean() > 0.5:
-                return carve(views, masks, centre, up, radius, None, resolution, tolerance, warnings)
+                return carve(views, masks, centre, up, radius, None, resolution, tolerance, warnings,
+                             threads=threads)
     base = bottom_level(solid)
     if not plane:
         warnings.append(TILT_WARNING)
@@ -287,8 +316,8 @@ def carve(views, masks, centre, up, radius, plane, resolution, tolerance, warnin
     step = float(extent.max() / resolution)
     shape = tuple(np.ceil(extent / step).astype(int) + 1)
     field = np.empty(shape, np.float32)
-    # Work through slabs so memory does not grow with the number of voxels.
-    for start in range(0, shape[0], 16):
+
+    def fill_slab(start):
         slab = (min(16, shape[0] - start), *shape[1:])
         points = grid_points(axes, centre, corner + (start * step, 0, 0), slab, step)
         total, visible = np.zeros(len(points), np.float32), np.zeros(len(points), np.int16)
@@ -299,6 +328,11 @@ def carve(views, masks, centre, up, radius, plane, resolution, tolerance, warnin
         total /= np.maximum(visible, 1)
         total[visible < 0.25 * len(used)] = 1
         field[start:start + slab[0]] = total.reshape(slab)
+
+    # Grid construction can hold three float64 coordinates in three arrays per voxel.
+    slab_bytes = min(16, shape[0]) * shape[1] * shape[2] * 72
+    workers = min(threads, 1 + (100 << 20) // slab_bytes)
+    run_workers(fill_slab, range(0, shape[0], 16), workers)
     # Some masks lose a dark or clear edge on the ground, which leaves a notch between the points
     # that stand. Fill it from just above unless many views see through it.
     foot = round(0.1 * shape[2])

@@ -122,7 +122,7 @@ class Metrics:
 
         def sample():
             nonlocal peak
-            while not done.wait(0.075):
+            while not done.wait(0.5):
                 peak = max(peak, self.resident())
 
         monitor = threading.Thread(target=sample, daemon=True)
@@ -158,7 +158,7 @@ def carve_shape(views, masks, centre, up, radius, settings, mat, warnings):
     plane = (UP, 0.0) if mat else support_plane(views.points, centre, up, radius)
     vertices, faces, frame, used, step = carve(
         views, masks, centre, up, radius, plane, settings.resolution,
-        0.05 if mat else 0.07, warnings, exact=bool(mat))
+        0.05 if mat else 0.07, warnings, exact=bool(mat), threads=settings.threads)
     if len(used) < len(masks):
         warnings.append(FEW_MASKS.format(len(masks) - len(used), len(masks)))
     vertices, faces = build_mesh(vertices, faces, step, settings.triangles)
@@ -181,12 +181,14 @@ def reconstruct_capture(kind, source, preset, work):
             warnings.append(FEW_POSES.format(registered, count))
     with metrics.stage("masks"):
         segment = Segmenter(settings.threads)
-        centre, radius, rough = locate(everything, images, segment, centre)
-        # Flat sides only come out at true size when some photo looks along them, so measure with every photo.
-        limit = settings.mat_views if mat else settings.views
-        views = everything.subset(pick_views(everything, images, centre, radius, limit))
-        masks = segment_views(views, images, segment, rough)
-        segment.close()
+        try:
+            centre, radius, rough = locate(everything, images, segment, centre)
+            # Flat sides only come out at true size when some photo looks along them, so measure with every photo.
+            limit = settings.mat_views if mat else settings.views
+            views = everything.subset(pick_views(everything, images, centre, radius, limit))
+            masks = segment_views(views, images, segment, rough)
+        finally:
+            segment.close()
         if (work / "known").is_dir():
             masks = trust_print(masks, views, work / "known", centre)
         if len(views.names) < registered:

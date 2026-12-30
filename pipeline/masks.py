@@ -3,7 +3,9 @@
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Lock
 
 import cv2
 import numpy as np
@@ -23,19 +25,24 @@ class Segmenter:
     def __init__(self, threads):
         self.threads = threads
         self.session = None
+        self.lock = Lock()
         command = os.environ.get("VT3D_GPU", "").split(":")
         ready = len(command) == 2 and all(map(os.path.isfile, command))
         self.gpu = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) if ready else None
 
     def close(self):
+        with self.lock:
+            self._close()
+
+    def _close(self):
         if self.gpu:
             self.gpu.kill()
             self.gpu.communicate()
         self.gpu = self.session = None
 
-    def on_gpu(self, batch):
+    def on_gpu(self, payload):
         try:
-            self.gpu.stdin.write(batch.tobytes())
+            self.gpu.stdin.write(payload)
             self.gpu.stdin.flush()
             score = np.frombuffer(self.gpu.stdout.read(4 * SIZE * SIZE), np.float32)
         except OSError:
@@ -54,12 +61,14 @@ class Segmenter:
     def __call__(self, image):
         rgb = cv2.cvtColor(cv2.resize(image, (SIZE, SIZE), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
         batch = (rgb.astype(np.float32) / 255 - 0.5).transpose(2, 0, 1)[None]
-        score = self.on_gpu(batch) if self.gpu else None
-        if score is None:
-            if self.gpu:
-                print("GPU segmentation failed, using the CPU", file=sys.stderr)
-                self.close()
-            score = self.on_cpu(batch)
+        payload = batch.tobytes() if self.gpu else None
+        with self.lock:
+            score = self.on_gpu(payload) if self.gpu else None
+            if score is None:
+                if self.gpu:
+                    print("GPU segmentation failed, using the CPU", file=sys.stderr)
+                    self._close()
+                score = self.on_cpu(batch)
         score = (score - score.min()) / max(1e-6, np.ptp(score))
         return cv2.resize((score * 255).astype(np.uint8), image.shape[1::-1], interpolation=cv2.INTER_LINEAR)
 
@@ -107,8 +116,9 @@ def locate(views, images, segment, centre):
 
 def segment_views(views, images, segment, rough):
     """One mask per photo. The model loses dark or clear parts unless the object fills the crop."""
-    masks = []
-    for i, name in enumerate(views.names):
+
+    def segment_view(item):
+        i, name = item
         image = cv2.imread(str(images / name))
         height, width = image.shape[:2]
         pixel, _ = views.project(i, rough)
@@ -136,5 +146,8 @@ def segment_views(views, images, segment, rough):
             # Keep the soft edge of the chosen blob, it carries sub-pixel shape.
             near = cv2.dilate((labels == best).astype(np.uint8), np.ones((9, 9), np.uint8))
             full[y0:y1, x0:x1] = np.where(near, crop, 0)
-        masks.append(full)
-    return masks
+        return full
+
+    # One worker prepares a photo while the GPU handles the other's.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        return list(pool.map(segment_view, enumerate(views.names)))

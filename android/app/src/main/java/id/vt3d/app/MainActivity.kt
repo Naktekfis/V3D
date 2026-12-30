@@ -715,7 +715,7 @@ class MainActivity : Activity() {
     private fun showGuide() = ask("Cara merekam", """
         1. Taruh benda di tempat terang dan jangan digeser. Sisakan sedikit ruang di sekelilingnya.
 
-        2. Putaran pertama: kelilingi benda pelan, sekitar 30 detik, dengan seluruh benda terlihat.
+        2. Putaran pertama: tahan HP agak rendah, hampir setinggi benda. Kelilingi pelan, sekitar 30 detik, dengan seluruh benda terlihat.
 
         3. Putaran kedua: angkat HP lebih tinggi supaya bagian atasnya ikut terlihat.
 

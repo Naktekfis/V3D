@@ -22,7 +22,7 @@ import numpy as np
 from capture import describe, pick_views
 from export import export_model
 from frames import BAD_PHOTOS, BAD_VIDEO, CaptureError, VideoQuality, select_frames
-from geometry import build_mesh, carve, estimate_orbit, silhouette_scores, support_plane
+from geometry import build_mesh, carve, estimate_orbit, signed_volume, silhouette_scores, support_plane
 from masks import Segmenter, locate, segment_views
 from mat import UP, mat_poses
 from poses import solve_poses
@@ -140,6 +140,21 @@ def size_mm(vertices):
     return [round(float(v), 1) for v in (max(sides), min(sides), np.ptp(vertices[:, 2]))]
 
 
+def volume_ml(vertices, faces):
+    return round(signed_volume(vertices, faces) / 1000, 1)
+
+
+def carve_shape(views, masks, centre, up, radius, settings, mat, warnings):
+    plane = (UP, 0.0) if mat else support_plane(views.points, centre, up, radius)
+    vertices, faces, frame, used, step = carve(
+        views, masks, centre, up, radius, plane, settings.resolution,
+        0.05 if mat else 0.07, warnings, exact=bool(mat))
+    if len(used) < len(masks):
+        warnings.append(FEW_MASKS.format(len(masks) - len(used), len(masks)))
+    vertices, faces = build_mesh(vertices, faces, step, settings.triangles)
+    return vertices, faces, frame, used
+
+
 def reconstruct_capture(kind, source, preset, work):
     warnings, compromises = [], []
     settings = configure(preset)
@@ -157,20 +172,15 @@ def reconstruct_capture(kind, source, preset, work):
     with metrics.stage("masks"):
         segment = Segmenter(settings.threads)
         centre, radius, rough = locate(everything, images, segment, centre)
-        views = everything.subset(pick_views(everything, images, centre, radius, settings.views))
+        # Flat sides only come out at true size when some photo looks along them, so measure with every photo.
+        limit = settings.frames if mat else settings.views
+        views = everything.subset(pick_views(everything, images, centre, radius, limit))
         masks = segment_views(views, images, segment, rough)
         segment.close()
         if len(views.names) < registered:
             compromises.append(f"Bentuk dan tekstur memakai {len(views.names)} bingkai terbaik dari berbagai sudut.")
     with metrics.stage("mesh"):
-        plane = (UP, 0.0) if mat else support_plane(views.points, centre, up, radius)
-        # Poses from a mat are exact enough to believe a silhouette that few views share.
-        vertices, faces, frame, used, step = carve(
-            views, masks, centre, up, radius, plane, settings.resolution,
-            0.05 if mat else 0.07, warnings, check_plane=not mat)
-        if len(used) < len(masks):
-            warnings.append(FEW_MASKS.format(len(masks) - len(used), len(masks)))
-        vertices, faces = build_mesh(vertices, faces, step, settings.triangles)
+        vertices, faces, frame, used = carve_shape(views, masks, centre, up, radius, settings, mat, warnings)
         # Prints half hidden by the object stay in some masks and would pass for lost thin parts.
         scores = silhouette_scores(views.subset(used), [masks[i] for i in used], frame, vertices, faces,
                                    [] if mat else warnings)
@@ -196,6 +206,7 @@ def reconstruct_capture(kind, source, preset, work):
         "stage_peak_rss_mb": metrics.stage_rss, "stage_work_bytes": metrics.stage_disk,
         "poses": {"method": "mat" if mat else "features", "mat": mat},
         "scale": "millimetres" if mat else "unknown", "size_mm": size_mm(vertices) if mat else None,
+        "volume_ml": volume_ml(vertices, faces) if mat else None,
         "warnings": warnings, "compromises": compromises,
     }
 

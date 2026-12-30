@@ -210,8 +210,21 @@ def bottom_level(solid):
     return used[np.flatnonzero(lower >= 0.6 * np.median(lower))[0]]
 
 
-def carve(views, masks, centre, up, radius, plane, resolution, tolerance, warnings, *, check_plane=True):
-    """Soft-vote visual hull. Returns object-frame mesh, its frame and the used views."""
+def lone_cuts(votes, used, shape, kept):
+    """Views that alone cut a thick part off what the others keep, as a mask missing a part does.
+
+    A good photo along a flat side also cuts alone, but only a thin layer.
+    """
+    block = np.ones((3, 3, 3), bool)
+    return [k for k, i in enumerate(used)
+            if nd.binary_erosion((kept & (votes[i] > 0.5)).reshape(shape), block).any()]
+
+
+def carve(views, masks, centre, up, radius, plane, resolution, tolerance, warnings, *, exact=False):
+    """Soft-vote visual hull. Returns object-frame mesh, its frame and the used views.
+
+    Exact poses and plane, as from a mat, let fewer photos decide the shape.
+    """
     vertical = plane[0] if plane else up
     axes = level_axes(vertical, views.eyes - centre)
     ground = (plane[1] - centre @ vertical) if plane else -1.15 * radius
@@ -233,9 +246,15 @@ def carve(views, masks, centre, up, radius, plane, resolution, tolerance, warnin
         if missing.max() < 0.2:
             break
         used = np.delete(used, missing.argmax())
+    if exact:
+        odd = lone_cuts(votes, used, shape, enough & (average < tolerance))
+        if len(odd) <= 0.1 * len(used):
+            used = np.delete(used, odd)
+            # Two photos must still agree, since one alone also cuts by its pixel errors.
+            tolerance = min(tolerance, 1.5 / len(used))
     solid = main_piece((enough & (average < 0.25)).reshape(shape))[0]
     del votes, seen, points
-    if plane and check_plane:
+    if plane and not exact:
         # Small silhouette fringes at the table cannot justify keeping a deep section.
         footprint = np.argwhere(solid[:, :, 0] & (average.reshape(shape)[:, :, 0] < tolerance))
         if len(footprint) >= 50:
@@ -342,6 +361,12 @@ def closed_pieces(vertices, faces):
     return connected_components(graph, directed=False)[0]
 
 
+def signed_volume(vertices, faces):
+    """Enclosed volume in cubic mesh units, positive for outward winding."""
+    a, b, c = np.asarray(vertices[faces], dtype=np.float64).transpose(1, 0, 2)
+    return float(np.einsum("ij,ij->", a, np.cross(b, c)) / 6)
+
+
 def build_mesh(vertices, faces, step, triangles):
     base = vertices[:, 2].min() + step
     vertices = smooth(vertices, faces, base, 15)
@@ -359,8 +384,7 @@ def build_mesh(vertices, faces, step, triangles):
             break
     else:
         raise ValueError("Mesh is not one closed piece")
-    a, b, c = reduced[small].transpose(1, 0, 2)
-    if np.einsum("ij,ij->", a, np.cross(b, c)) < 0:
+    if signed_volume(reduced, small) < 0:
         small = small[:, ::-1]
     return reduced, small
 

@@ -149,7 +149,7 @@ def test_full_circle(folder):
 
     # The volume may differ from the ideal carving by less than one grid step of skin.
     scale = np.ptp(truth[:, 2])
-    volume = np.einsum("ij,ij->", triangles[:, 0], np.cross(triangles[:, 1], triangles[:, 2])) / 6 * scale ** 3
+    volume = geometry.signed_volume(xyz, faces) * scale ** 3
     skin = np.linalg.norm(normals, axis=1).sum() / 2 * scale ** 2 * step
     box = np.array([(-.7, -.5, 0), (.7, .5, 1.95)])
     points = np.random.default_rng(1).uniform(*box, (200_000, 3))

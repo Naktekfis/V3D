@@ -56,7 +56,7 @@ def fake_gst():
 class NvdecTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        workspace = tempfile.TemporaryDirectory(prefix="vt3d-nvdec-")
+        workspace = tempfile.TemporaryDirectory(prefix="v3d-nvdec-")
         cls.addClassCleanup(workspace.cleanup)
         cls.root = Path(workspace.name)
         cls.gst = cls.root / "gst-launch"

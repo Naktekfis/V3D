@@ -70,7 +70,7 @@ def test_media(video, root):
 
 if __name__ == "__main__":
     video = Path(sys.argv[1]).resolve()
-    with tempfile.TemporaryDirectory(prefix="vt3d-selfcheck-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="v3d-selfcheck-") as scratch:
         root = Path(scratch) / "in"
         root.mkdir()
         test_media(video, root)

@@ -291,6 +291,6 @@ if __name__ == "__main__":
              "false-plane": test_false_plane, "crop": test_crop,
              "texture": test_texture, "empty-sample": test_empty_sample, "zenith": test_zenith}
     for test in [tests[name] for name in sys.argv[1:] or tests]:
-        with tempfile.TemporaryDirectory(prefix="vt3d-carving-") as scratch:
+        with tempfile.TemporaryDirectory(prefix="v3d-carving-") as scratch:
             test(Path(scratch))
     print("ok")

@@ -21,6 +21,6 @@ flock 9
 exec env -i HOME=/tmp LANG=C.UTF-8 PATH="$H/bundle/bin:/usr/bin:/bin" \
     QT_QPA_PLATFORM=offscreen PYTHONDONTWRITEBYTECODE=1 \
     GST_PLUGIN_SYSTEM_PATH="$H/gst" LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu/tegra:/usr/local/cuda-10.2/targets/aarch64-linux/lib \
-    VT3D_MODEL="$H/models/isnet-general-use.onnx" VT3D_GPU="$H/gpu/gpu_segment:$H/gpu/isnet-1024.engine" \
+    V3D_MODEL="$H/models/isnet-general-use.onnx" V3D_GPU="$H/gpu/gpu_segment:$H/gpu/isnet-1024.engine" \
     bwrap --unshare-user --unshare-pid --unshare-net --unshare-ipc --die-with-parent \
     --proc /proc --dev /dev --tmpfs /tmp --chdir /tmp "$@"

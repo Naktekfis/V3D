@@ -1,0 +1,16 @@
+[Unit]
+Description=v3d worker (detail)
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/v3d/server/private/worker.env
+ExecStart=/usr/bin/env python3 -B %h/v3d/server/worker.py --presets detail --work-dir %h/v3d/server/private/work-detail
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=30
+UMask=0077
+
+[Install]
+WantedBy=default.target

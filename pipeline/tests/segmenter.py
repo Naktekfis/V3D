@@ -29,7 +29,7 @@ def main():
         helper.write_text(HELPER.format(python=sys.executable, size=masks.SIZE))
         helper.chmod(0o700)
         engine.write_text("2")
-        os.environ["VT3D_GPU"] = f"{helper}:{engine}"
+        os.environ["V3D_GPU"] = f"{helper}:{engine}"
         segment = masks.Segmenter(1)
         slow = []
         segment.on_cpu = lambda batch: slow.append(1) or batch[0, 0]
@@ -38,7 +38,7 @@ def main():
             assert mask.shape == (300, 200) and (mask[110:190, 60:140] == 255).all() and not mask[:90].any()
             assert len(slow) == (round_ == 2), "only the image after the helper stopped may use the CPU"
         assert segment.gpu is None
-        os.environ["VT3D_GPU"] = f"{helper}:{folder}/missing"
+        os.environ["V3D_GPU"] = f"{helper}:{folder}/missing"
         assert masks.Segmenter(1).gpu is None
     print("PASS segmenter")
 

@@ -29,7 +29,7 @@ fi
 
 error() {
     local status=$1 code=$2 message=$3 temp
-    if temp=$(mktemp "$out/.vt3d-error.XXXXXXXX"); then
+    if temp=$(mktemp "$out/.v3d-error.XXXXXXXX"); then
         if printf '{"code":"%s","message":"%s"}\n' "$code" "$message" > "$temp"; then
             mv -fT -- "$temp" "$out/error.json" || rm -f -- "$temp"
         else
@@ -75,10 +75,10 @@ cpus=$(nproc)
 (( cpus <= 4 )) || cpus=4
 # Docker before 20.10.10 may block clone3, so no thread starts: name a profile that allows it.
 seccomp=()
-[[ -z ${VT3D_SECCOMP:-} ]] || seccomp=(--security-opt "seccomp=$VT3D_SECCOMP")
+[[ -z ${V3D_SECCOMP:-} ]] || seccomp=(--security-opt "seccomp=$V3D_SECCOMP")
 uid=$(id -u)
 gid=$(id -g)
-stage=$(mktemp -d "$out/.vt3d-container.XXXXXXXX") || internal_error
+stage=$(mktemp -d "$out/.v3d-container.XXXXXXXX") || internal_error
 trap 'rm -rf -- "$stage"' EXIT
 if [[ $uid == 0 ]]; then
     uid=65534
@@ -93,7 +93,7 @@ docker run --rm --init --network none --read-only --cap-drop ALL \
     --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
     --mount "type=bind,src=$input,dst=$capture_path,readonly" \
     --mount "type=bind,src=$stage,dst=/out" \
-    "${VT3D_PIPELINE_IMAGE:-vt3d-pipeline:latest}" \
+    "${V3D_PIPELINE_IMAGE:-v3d-pipeline:latest}" \
     --type "$capture_type" --input "$capture_path" --out /out --preset "$preset" || status=$?
 
 if [[ $status == 0 && -s $stage/model.glb && -s $stage/metrics.json ]]; then

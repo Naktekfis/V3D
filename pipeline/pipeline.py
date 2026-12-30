@@ -246,7 +246,7 @@ def main():
             raise CaptureError("bad_input", BAD_VIDEO)
         if options.type == "photos" and (not source.is_dir() or source in (output, *output.parents)):
             raise CaptureError("bad_input", BAD_PHOTOS)
-        with tempfile.TemporaryDirectory(prefix=".vt3d-", dir=output) as directory:
+        with tempfile.TemporaryDirectory(prefix=".v3d-", dir=output) as directory:
             work = Path(directory)
             metrics = reconstruct_capture(options.type, source, options.preset, work)
             write_json(work / "metrics.json", metrics)
@@ -259,7 +259,7 @@ def main():
     except Exception:
         traceback.print_exc()
         code, message, status = "pipeline_failed", "Pemrosesan gagal, coba lagi nanti.", 1
-    with tempfile.TemporaryDirectory(prefix=".vt3d-error-", dir=output) as directory:
+    with tempfile.TemporaryDirectory(prefix=".v3d-error-", dir=output) as directory:
         path = Path(directory) / "error.json"
         write_json(path, {"code": code, "message": message})
         path.replace(output / path.name)

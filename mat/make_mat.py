@@ -103,9 +103,9 @@ def draw(name, tags):
         rect(left + i * 10 - (0.4 if i == 10 else 0), base - tall, 0.4, tall)
     text(left + 103, base + 0.6, "100 mm")
     if small:
-        text(left + 123, base + 0.6, f"Vt3D A4 {name[3].upper()}  \\267  Skala 100%")
+        text(left + 123, base + 0.6, f"V3D A4 {name[3].upper()}  \\267  Skala 100%")
     else:
-        text(left + 135, base + 0.6, f"Vt3D {name[0].upper()}  \\267  {NOTE}")
+        text(left + 135, base + 0.6, f"V3D {name[0].upper()}  \\267  {NOTE}")
     return "\n".join(ops).encode("latin-1")
 
 
@@ -156,11 +156,11 @@ if __name__ == "__main__":
     halves = []
     for mat, tags in MATS.items():
         if page_of(mat) == PAGE:
-            (folder / f"vt3d-alas-{mat}.pdf").write_bytes(pdf(draw(mat, tags)))
+            (folder / f"v3d-alas-{mat}.pdf").write_bytes(pdf(draw(mat, tags)))
         else:
             halves.append(draw(mat, tags))
-    (folder / "vt3d-alas-a4-potong-dua.pdf").write_bytes(pdf(side_by_side(*halves)))
+    (folder / "v3d-alas-a4-potong-dua.pdf").write_bytes(pdf(side_by_side(*halves)))
     for name in art.art_files():
         stream = draw_art(name.removeprefix("a4-ajaib-"))
-        (folder / f"vt3d-alas-{name}.pdf").write_bytes(pdf(stream, HALF))
-        (folder / f"vt3d-alas-{name}-a3-isi-dua.pdf").write_bytes(pdf(side_by_side(stream, stream)))
+        (folder / f"v3d-alas-{name}.pdf").write_bytes(pdf(stream, HALF))
+        (folder / f"v3d-alas-{name}-a3-isi-dua.pdf").write_bytes(pdf(side_by_side(stream, stream)))

@@ -121,7 +121,7 @@ def test_gpu_failure(folder):
         image[8 + 8 * i:16 + 8 * i, 20:38] = 255
         images.append(image)
 
-    with patch.object(masks, "SIZE", 64), patch.dict(os.environ, {"VT3D_GPU": f"{helper}:{engine}"}):
+    with patch.object(masks, "SIZE", 64), patch.dict(os.environ, {"V3D_GPU": f"{helper}:{engine}"}):
         segment = masks.Segmenter(1)
         calls, warning, together = [], io.StringIO(), Barrier(2, timeout=3)
 

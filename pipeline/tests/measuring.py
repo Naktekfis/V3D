@@ -169,7 +169,7 @@ def test_object(preset, name, obj):
     settings = configure(preset)
     cv2.setNumThreads(1)
     sides, truth, parts = OBJECTS[obj]
-    with tempfile.TemporaryDirectory(prefix="vt3d-measuring-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="v3d-measuring-") as scratch:
         views, images, masks = render(Path(scratch), name, settings, sides[2], parts)
         aim, up = geometry.estimate_orbit(views)
         by_path = dict(zip((str(images / filename) for filename in views.names), masks))

@@ -14,19 +14,19 @@ import onnxruntime
 from frames import CaptureError
 from geometry import NO_OBJECT, nearest_point, outside_votes
 
-MODEL = Path(os.environ.get("VT3D_MODEL", Path(__file__).with_name("isnet-general-use.onnx")))
+MODEL = Path(os.environ.get("V3D_MODEL", Path(__file__).with_name("isnet-general-use.onnx")))
 ANCHORS = 8
 SIZE = 1024
 
 
 class Segmenter:
-    """Runs on the GPU when VT3D_GPU names the helper and its engine, otherwise on the CPU."""
+    """Runs on the GPU when V3D_GPU names the helper and its engine, otherwise on the CPU."""
 
     def __init__(self, threads):
         self.threads = threads
         self.session = None
         self.lock = Lock()
-        command = os.environ.get("VT3D_GPU", "").split(":")
+        command = os.environ.get("V3D_GPU", "").split(":")
         ready = len(command) == 2 and all(map(os.path.isfile, command))
         self.gpu = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) if ready else None
 

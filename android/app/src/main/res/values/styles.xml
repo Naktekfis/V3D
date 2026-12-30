@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Vt3D</string>
+    <string name="app_name">V3D</string>
     <!-- The wall of the opening stage, so starting never flashes white. -->
     <color name="ground">#9ED3B8</color>
     <color name="icon_ground">#C4DAE5</color>

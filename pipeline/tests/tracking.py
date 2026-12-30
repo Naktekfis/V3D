@@ -68,7 +68,7 @@ def photograph(page, i, rng, size=PAGE):
 
 def test_mat(name):
     rng, page = np.random.default_rng(3), sheet(name)
-    with tempfile.TemporaryDirectory(prefix="vt3d-mat-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="v3d-mat-") as scratch:
         work = Path(scratch)
         (work / "images").mkdir()
         eyes = {}
@@ -112,7 +112,7 @@ def test_art(name):
     page = (0.8 * page + 0.2 * page.mean(axis=2, keepdims=True)) ** 0.8 * 0.85 + 0.15
     page = np.uint8(255 * page * (0.72, 0.9, 1))
     rng = np.random.default_rng(3)
-    with tempfile.TemporaryDirectory(prefix="vt3d-mat-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="v3d-mat-") as scratch:
         work = Path(scratch)
         (work / "images").mkdir()
         eyes = {}
@@ -146,7 +146,7 @@ def test_art(name):
 
 
 def test_no_mat():
-    with tempfile.TemporaryDirectory(prefix="vt3d-mat-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="v3d-mat-") as scratch:
         work = Path(scratch)
         (work / "images").mkdir()
         page = np.random.default_rng(1).integers(0, 255, (1485, 2100), np.uint8)

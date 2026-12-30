@@ -26,15 +26,15 @@ fun quoted(value: String) = buildString {
 }
 
 android {
-    namespace = "id.vt3d.app"
+    namespace = "id.v3d.app"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "id.vt3d.app"
+        applicationId = "id.v3d.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.0-beta4"
+        versionCode = 6
+        versionName = "1.0-beta5"
 
         mapOf(
             "SERVER_URL" to "server.url",
@@ -50,6 +50,7 @@ android {
         create("release") {
             local.getProperty("release.store")?.let { storeFile = file(it) }
             storePassword = local.getProperty("release.password")
+            // Keep this alias for the existing signing key.
             keyAlias = "vt3d"
             keyPassword = local.getProperty("release.password")
         }
@@ -93,12 +94,12 @@ tasks.register<Copy>("exportApk") {
     dependsOn("assembleDebug")
     from(layout.buildDirectory.file("outputs/apk/debug/app-debug.apk"))
     into(rootProject.layout.buildDirectory)
-    rename { "vt3d-debug.apk" }
+    rename { "v3d-debug.apk" }
 }
 
 tasks.register<Copy>("exportRelease") {
     dependsOn("assembleRelease")
     from(layout.buildDirectory.file("outputs/apk/release/app-release.apk"))
     into(rootProject.layout.buildDirectory)
-    rename { "vt3d.apk" }
+    rename { "v3d.apk" }
 }

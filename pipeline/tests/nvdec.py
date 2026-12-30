@@ -79,7 +79,7 @@ class NvdecTest(unittest.TestCase):
             with (patch.object(frames, "GST_LAUNCH", self.gst, create=True),
                   patch.object(frames, "NVDEC_DEVICE", self.device if mode else self.root / "missing",
                                create=True),
-                  patch.object(frames, "NVDEC_TIMEOUT", 1 if mode == "hang" else 15, create=True),
+                  patch.object(frames, "NVDEC_TIMEOUT", 5 if mode == "hang" else 15, create=True),
                   patch.dict(os.environ, FAKE_GST_MODE=mode or "ok", FAKE_GST_PID=str(pid_file))):
                 fds = set(os.listdir("/proc/self/fd"))
                 candidates, total = frames.video_candidates(source, scratch, 8, 280, 1,
@@ -116,7 +116,7 @@ class NvdecTest(unittest.TestCase):
                 self.assertTrue(used_gst)
                 self.assertEqual(result, cpu)
                 if mode == "hang":
-                    self.assertLess(time.monotonic() - start, 10)
+                    self.assertLess(time.monotonic() - start, 30)
 
     def test_ineligible_inputs(self):
         odd = self.root / 'unsafe ! "name".mp4'

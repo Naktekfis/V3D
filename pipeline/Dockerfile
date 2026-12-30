@@ -12,7 +12,7 @@ RUN pip install --no-cache-dir --break-system-packages --only-binary :all: -r /a
 COPY .cache/models/isnet-general-use.onnx /app/isnet-general-use.onnx
 RUN echo '60920e99c45464f2ba57bee2ad08c919a52bbf852739e96947fbb4358c0d964a  /app/isnet-general-use.onnx' | sha256sum -c - \
     && chmod 644 /app/isnet-general-use.onnx
-COPY pipeline/*.py mat/make_mat.py /app/
+COPY pipeline/*.py mat/*.py mat/*.png /app/
 ENV QT_QPA_PLATFORM=offscreen PYTHONDONTWRITEBYTECODE=1 HOME=/tmp XDG_CACHE_HOME=/tmp
 RUN colmap matches_importer -h 2>&1 | grep -q match_list_path \
     && cd /app && python3 -c 'import cv2, fast_simplification, onnxruntime, scipy.ndimage, skimage.measure, mat'

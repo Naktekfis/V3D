@@ -25,6 +25,7 @@ from frames import BAD_PHOTOS, BAD_VIDEO, CaptureError, VideoQuality, select_fra
 from geometry import build_mesh, carve, estimate_orbit, signed_volume, silhouette_scores, support_plane
 from masks import Segmenter, locate, segment_views
 from mat import UP, mat_poses
+from printed import trust_print
 from poses import solve_poses
 from texture import bake
 
@@ -186,6 +187,8 @@ def reconstruct_capture(kind, source, preset, work):
         views = everything.subset(pick_views(everything, images, centre, radius, limit))
         masks = segment_views(views, images, segment, rough)
         segment.close()
+        if (work / "known").is_dir():
+            masks = trust_print(masks, views, work / "known", centre)
         if len(views.names) < registered:
             compromises.append(f"Bentuk dan tekstur memakai {len(views.names)} bingkai terbaik dari berbagai sudut.")
     with metrics.stage("mesh"):

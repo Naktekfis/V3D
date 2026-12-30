@@ -18,7 +18,9 @@ import mat
 import poses
 from frames import CaptureError
 from mat import MATS, find_tags, mat_poses
+from art import art_files
 from make_mat import FAMILY, PAGE, SQUARES, page_of
+from printed import trust_print
 
 SIZE, FOCAL, BEND, DENSITY = (720, 1280), 1050.0, np.array([0.06, 0, 0, 0, 0]), 5
 CAMERA = np.array([[FOCAL, 0, 359.5], [0, FOCAL, 639.5], [0, 0, 1]])
@@ -58,8 +60,8 @@ def photograph(page, i, rng, size=PAGE):
     ground[rays[:, 2] >= 0] = -1e6
     # Texel k covers k to k + 1, so its centre lies half a texel further.
     spot = (ground[:, :2] * (1, -1) * DENSITY - 0.5).reshape(SIZE[1], SIZE[0], 2).astype(np.float32)
-    photo = cv2.remap(cv2.GaussianBlur(page, (0, 0), 1.2), spot, None, cv2.INTER_LINEAR, borderValue=120)
-    cv2.circle(photo, (360, 600), 130, 60, -1)
+    photo = cv2.remap(cv2.GaussianBlur(page, (0, 0), 1.2), spot, None, cv2.INTER_LINEAR, borderValue=(120, 120, 120))
+    cv2.circle(photo, (360, 600), 130, (60, 60, 60), -1)
     photo = np.clip(photo * 0.8 + rng.normal(10, 3, photo.shape), 0, 255).astype(np.uint8)
     return photo, eye
 
@@ -102,6 +104,45 @@ def test_mat(name):
             assert np.abs(clean[520:680, 280:440].astype(int) - photo[520:680, 280:440]).max() < 40
         print(f"{name}: camera off by {np.median(off):.2f} mm, at most {off.max():.2f}, "
               f"error {views.error:.2f} px")
+
+
+def test_art(name):
+    """The illustrated mat from a dull printer under a yellow lamp, with a dark object on it."""
+    page = cv2.imread(str(art_files()[name])).astype(np.float32) / 255
+    page = (0.8 * page + 0.2 * page.mean(axis=2, keepdims=True)) ** 0.8 * 0.85 + 0.15
+    page = np.uint8(255 * page * (0.72, 0.9, 1))
+    rng = np.random.default_rng(3)
+    with tempfile.TemporaryDirectory(prefix="vt3d-mat-") as scratch:
+        work = Path(scratch)
+        (work / "images").mkdir()
+        eyes = {}
+        for i in range(COUNT):
+            photo, eyes[f"{i:04}.jpg"] = photograph(page, i, rng, page_of(name))
+            cv2.imwrite(str(work / "images" / f"{i:04}.jpg"), photo)
+        views, images, found = mat_poses(work, COUNT)
+        assert found == name and len(views.names) == COUNT
+        off = np.linalg.norm(views.eyes - [eyes[n] for n in views.names], axis=1)
+        assert off.max() < 4 and views.error < 0.6, (off, views.error)
+        discs, spoiled = [], []
+        for photo_name in views.names:
+            grey = cv2.cvtColor(cv2.imread(str(images / photo_name)), cv2.COLOR_BGR2GRAY)
+            around, _ = cv2.findContours(np.uint8(cv2.medianBlur(grey, 9) < 80) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            disc = cv2.drawContours(np.zeros(grey.shape, np.uint8), [max(around, key=cv2.contourArea)], -1, 255, -1)
+            # A segmentation that lost the bottom of the object and took some print beside it.
+            wrong = disc.copy()
+            wrong[660:] = 0
+            # Only on the mat; nothing is known about the table around it.
+            corners = np.array([(0, 0, 0), (210, 0, 0), (210, -297, 0), (0, -297, 0)], np.float32)
+            table = cv2.fillConvexPoly(np.ones(grey.shape, np.uint8), np.int32(views.project(len(discs), corners)[0]), 0)
+            wrong[560:640, 470:600] = np.where(table[560:640, 470:600], 0, 255)
+            discs.append(disc > 127)
+            spoiled.append(wrong)
+        fixed = trust_print(spoiled, views, work / "known", np.array([105., -148.5, 0]))
+        before, after = ([((m > 127) & d).sum() / ((m > 127) | d).sum() for m, d in zip(masks, discs)]
+                         for masks in (spoiled, fixed))
+        print(f"{name}: camera off by {np.median(off):.2f} mm, at most {off.max():.2f}, error {views.error:.2f} px, "
+              f"outline {np.median(before):.3f} -> {np.median(after):.3f}, worst {min(after):.3f}")
+        assert np.median(after) > 0.95 and min(after) > 0.9, after
 
 
 def test_no_mat():
@@ -187,9 +228,9 @@ if __name__ == "__main__":
         test_empty_features()
     if not cases or "pairs" in cases:
         test_likely_pairs()
-    for name in cases or MATS:
+    for name in cases or [*MATS, *art_files()]:
         if name not in ("empty-features", "pairs"):
-            test_mat(name)
+            (test_art if name in art_files() else test_mat)(name)
     if not cases:
         test_no_mat()
     print("ok")

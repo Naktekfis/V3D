@@ -332,6 +332,21 @@ def run_job(lease, workspace):
         lease.thread.join(timeout=lease.args.timeout + 1)
 
 
+def give_back(client, held):
+    """Return the job of a worker that stopped midway, so it runs again before later ones."""
+    try:
+        job = json.loads(held.read_text())
+        client.call("POST", "/jobs/" + job["id"] + "/fail", dict(
+            permanent=False, code="worker_restarted",
+            message="Pekerja terputus saat membuat model."), job["lease"])
+    except (LeaseLost, ValueError):
+        pass
+    except APIError as error:
+        if error.status != 404:
+            raise
+    held.unlink()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default=os.getenv("VT3D_URL"))
@@ -366,13 +381,18 @@ def main():
         for folder in args.work_dir.glob("job-*"):
             if folder.is_dir():
                 shutil.rmtree(folder)
+        held = args.work_dir / "lease.json"
         while not stopping.is_set():
             try:
+                if held.exists():
+                    give_back(client, held)
                 starting = elapsed()
                 job = client.call("POST", "/claim", dict(presets=args.presets))
                 if job:
+                    held.write_text(json.dumps(dict(id=job["id"], lease=job["lease"])))
                     with tempfile.TemporaryDirectory(prefix="job-", dir=args.work_dir) as folder:
                         run_job(JobLease(client, job, args, stopping, starting), Path(folder))
+                    held.unlink()
             except PinError:
                 print("Server certificate fingerprint does not match", flush=True)
                 return 1

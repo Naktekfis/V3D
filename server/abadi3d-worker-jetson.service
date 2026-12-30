@@ -1,4 +1,4 @@
-# System unit: the docker group is granted to this service only, not to the login user.
+# System unit. Runs the pipeline natively, so the worker needs no Docker access.
 [Unit]
 Description=Vt3D worker (preview and detail)
 After=network-online.target docker.service
@@ -7,15 +7,24 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=tpt
-SupplementaryGroups=docker
 EnvironmentFile=/home/tpt/abadi3d/server/private/worker.env
-ExecStart=/usr/bin/python3 -B /home/tpt/abadi3d/server/worker.py --presets preview detail --work-dir /home/tpt/abadi3d/server/private/work
+ExecStart=/usr/bin/python3 -B /home/tpt/abadi3d/server/worker.py --presets preview detail --pipeline /home/tpt/abadi3d/pipeline/run-jetson.sh --work-dir /home/tpt/abadi3d/server/private/work
 Restart=always
 RestartSec=15
 Nice=10
+# The Jetson shares 4 GB with another service, which must survive if memory runs out.
+MemoryMax=1800M
+OOMScoreAdjust=800
 KillMode=control-group
 TimeoutStopSec=30
 UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/tpt/abadi3d/server/private/work
+InaccessiblePaths=-/home/tpt/tpt-rfid -/home/tpt/hmi-backups -/home/tpt/.ssh -/home/tpt/abadi3d/server/data
 
 [Install]
 WantedBy=multi-user.target

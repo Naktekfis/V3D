@@ -173,7 +173,8 @@ def nvdec_options(source, stream, container, rotation, rate, out_w, out_h):
         return None
     flip = {0: 0, 90: 1, 180: 2, 270: 3}[rotation % 360]
     return [
-        str(GST_LAUNCH), "-q", "filesrc", f"location={source}", "!", "qtdemux", "name=demux",
+        # Without --no-fault a crashed decoder waits for a debugger until the timeout.
+        str(GST_LAUNCH), "--no-fault", "-q", "filesrc", f"location={source}", "!", "qtdemux", "name=demux",
         "demux.video_0", "!", "queue", "!", parser, "!", "nvv4l2decoder", "!", "videorate", "!",
         f"video/x-raw(memory:NVMM),framerate={rate}/1", "!", "nvvidconv",
         f"flip-method={flip}", "interpolation-method=5", "!",

@@ -31,7 +31,7 @@ class LoadingTest {
                 loadingMessage("running", stage, 0))
             assertEquals(LoadingMessage("yeti", "Tidur dulu coba, 10 abad."),
                 loadingMessage("running", stage, 8_000))
-            assertEquals(LoadingMessage("yeti", "Jetson-nya kecil, semangatnya gede."),
+            assertEquals(LoadingMessage("yeti", "Mesinnya kecil, semangatnya gede."),
                 loadingMessage("running", stage, 16_000))
             assertEquals(loadingMessage("running", stage, 0), loadingMessage("running", stage, 24_000))
         }
@@ -46,11 +46,11 @@ class LoadingTest {
         assertEquals(stage, loadingMessage("running", "mesh", 16_000))
         assertEquals(LoadingMessage("yeti", "Tidur dulu coba, 10 abad."),
             loadingMessage("running", "mesh", 24_000))
-        assertEquals(LoadingMessage("yeti", "Jetson-nya kecil, semangatnya gede."),
+        assertEquals(LoadingMessage("yeti", "Mesinnya kecil, semangatnya gede."),
             loadingMessage("running", "mesh", 40_000))
         assertEquals(loadingMessage("running", "mesh", 8_000), loadingMessage("running", "mesh", 56_000))
         assertEquals(LoadingMessage("cat", "Tidur dulu coba, 10 abad."), loadingMessage("queued", "", 8_000))
-        assertEquals(LoadingMessage("cat", "Jetson-nya kecil, semangatnya gede."), loadingMessage("queued", "", 24_000))
+        assertEquals(LoadingMessage("cat", "Mesinnya kecil, semangatnya gede."), loadingMessage("queued", "", 24_000))
         assertEquals(loadingMessage("queued", "", 8_000), loadingMessage("queued", "", 40_000))
     }
 
@@ -58,6 +58,37 @@ class LoadingTest {
     fun otherStatesHaveNoMascot() {
         for (state in listOf("waiting", "uploading", "downloading", "ready", "blocked", "failed")) {
             assertNull(loadingMessage(state, "mesh", 0))
+        }
+    }
+
+    @Test
+    fun stepsCountFromTheQueueToTheExport() {
+        assertEquals(1, loadingStep("queued", ""))
+        assertEquals(listOf(2, 3, 4, 5, 6, 7),
+            listOf("frames", "poses", "masks", "mesh", "texture", "export").map { loadingStep("running", it) })
+        assertNull(loadingStep("running", "new_stage"))
+        assertNull(loadingStep("uploading", ""))
+    }
+
+    @Test
+    fun cardsNameTheNextStep() {
+        fun item(state: String, ahead: Int = -1) = Item("a", "Gelas", "video", "detail", listOf(100), 0, state = state, ahead = ahead)
+        assertEquals("Siap dimainkan", cardLine(item("ready"), true))
+        assertEquals("Unduh lagi", cardLine(item("ready"), false))
+        assertEquals("Gagal, rekam ulang", cardLine(item("failed"), false))
+        assertEquals("Antre nomor 3", cardLine(item("queued", 2), false))
+        assertEquals("Menunggu giliran", cardLine(item("queued"), false))
+    }
+
+    @Test
+    fun technicalMessagesNeverReachTheUser() {
+        for (message in listOf("Token server ditolak. Periksa Pengaturan.", "Sidik jari sertifikat berbeda.", "HTTP 500", "")) {
+            assertEquals("Coba lagi.", plain(message, "Coba lagi."))
+        }
+        assertEquals("Fotonya terlalu goyang.", plain("Fotonya terlalu goyang.", "Coba lagi."))
+        for (state in listOf("blocked", "unconfigured", "server_full", "server_error", "waiting_server", "failed")) {
+            val line = cardLine(Item("a", "Gelas", "video", "detail", listOf(100), 0, state = state), false)
+            assertEquals(line, plain(line, "technical"))
         }
     }
 }

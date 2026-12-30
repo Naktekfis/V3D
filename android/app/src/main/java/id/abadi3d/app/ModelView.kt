@@ -1,72 +1,299 @@
 package id.abadi3d.app
 
+import android.animation.ValueAnimator
 import android.content.Context
-import android.graphics.BitmapFactory
-import android.graphics.Color
-import android.opengl.GLES30.*
-import android.opengl.GLSurfaceView
-import android.opengl.GLUtils
-import android.opengl.Matrix
+import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
 import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.view.Choreographer
 import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
-import android.view.View
+import android.view.TextureView
 import android.view.accessibility.AccessibilityNodeInfo
-import java.io.File
-import java.nio.ByteBuffer
-import javax.microedition.khronos.egl.EGLConfig
-import javax.microedition.khronos.opengles.GL10
-import kotlin.math.atan
-import kotlin.math.sin
-import kotlin.math.tan
 
+/**
+ * The stage: a plate with one object that can be turned, zoomed and made to jump. A [hopping] object is a mascot.
+ * It owns its thread and EGL context, and drops both on [pause], so sheets and page changes never meet a lost context.
+ */
 internal class ModelView(
-    context: Context, file: File, dark: Boolean, issue: (String) -> Unit
-) : GLSurfaceView(context) {
-    private val render = ModelRenderer({ Glb(file) }, dark) { message -> post { issue(message) } }
-    private val gestures = ModelGestures(this, ::move)
+    context: Context, private var stage: Stage, private val hopping: Boolean,
+    @Volatile private var load: () -> Glb, private val opening: Boolean = false, private val issue: () -> Unit
+) : TextureView(context), TextureView.SurfaceTextureListener {
+    val animated = ValueAnimator.areAnimatorsEnabled()
+    var onZoom: (Boolean) -> Unit = {}
+    /** Replaces the hop of a tap. */
+    var onTap: (() -> Unit)? = null
+    var touched = 0L
+        private set
+    private val motion = if (opening) Motion(animated, false, 0.4f, 40f) else Motion(animated, hopping)
+    private var frames: Frames? = null
+    private var resumed = false
+    private var failures = 0
+    private var enlarged = false
 
     init {
-        contentDescription = "Model 3D. Geser untuk memutar, cubit untuk memperbesar."
-        isFocusable = true
-        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
-        setEGLContextClientVersion(3)
-        setEGLConfigChooser(8, 8, 8, 0, 16, 0)
-        preserveEGLContextOnPause = true
-        setRenderer(render)
-        renderMode = RENDERMODE_WHEN_DIRTY
+        surfaceTextureListener = this
+        isOpaque = !opening // its wall is the page behind, so both change colour in the same frame
+        if (hopping || opening) importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        else {
+            contentDescription = "Model 3D. Geser untuk memutar, cubit untuk memperbesar, ketuk supaya lompat."
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
+            isFocusable = true
+        }
+        isClickable = true
     }
 
-    override fun onTouchEvent(event: MotionEvent): Boolean = gestures.onTouchEvent(event)
+    fun resume() {
+        resumed = true
+        surfaceTexture?.let { start(it) }
+    }
+
+    fun pause() {
+        resumed = false
+        stop()
+    }
+
+    fun paint(stage: Stage) {
+        this.stage = stage
+        change { }
+    }
+
+    /** Puts another object on the stage. */
+    fun show(load: () -> Glb) {
+        this.load = load
+        frames?.show(load)
+    }
+
+    fun fill(part: Float) = change { fill(part) }
+    fun toggleSpin() = change { toggleSpin() }
+
+    fun hop() {
+        performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        change { jump() }
+    }
+
+    /** Hands over a picture of the stage as it is now, on a background thread; does nothing before the stage is ready. */
+    fun photo(done: (Bitmap) -> Unit) {
+        frames?.photo(done)
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        onTap?.invoke() ?: hop()
+        return true
+    }
+
+    private fun change(move: Motion.() -> Unit) {
+        val running = frames
+        if (running == null) motion.move() else running.post { motion.move() }
+    }
+
+    private val pinch = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(detector: ScaleGestureDetector): Boolean {
+            val factor = detector.scaleFactor
+            change { zoomBy(factor) }
+            return true
+        }
+    })
+    private var flung = false
+    private val drag = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onScroll(first: MotionEvent?, last: MotionEvent, dx: Float, dy: Float): Boolean {
+            if (last.pointerCount != 1 || pinch.isInProgress) return false
+            val step = degreesPerPixel()
+            change { drag(-dx * step, -dy * step) }
+            return true
+        }
+
+        override fun onFling(first: MotionEvent?, last: MotionEvent, speedX: Float, speedY: Float): Boolean {
+            flung = true
+            val step = degreesPerPixel()
+            change { release(speedX * step) }
+            return true
+        }
+
+        override fun onSingleTapUp(event: MotionEvent) = performClick()
+    }).apply { setIsLongpressEnabled(false) }
+
+    private fun degreesPerPixel() = 180f / minOf(width, height).coerceAtLeast(1)
+
+    @Suppress("ClickableViewAccessibility") // onSingleTapUp calls performClick
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            flung = false
+            touched = SystemClock.uptimeMillis()
+            change { grab() }
+        }
+        pinch.onTouchEvent(event)
+        drag.onTouchEvent(event)
+        if (event.actionMasked in listOf(MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL) && !flung) change { release() }
+        return true
+    }
 
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
         super.onInitializeAccessibilityNodeInfo(info)
+        info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, "Lompat"))
         actions.forEach { (id, text) -> info.addAction(AccessibilityNodeInfo.AccessibilityAction(id, text)) }
     }
 
     override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
         when (action) {
-            ROTATE_LEFT -> move { yaw -= 15f }
-            ROTATE_RIGHT -> move { yaw += 15f }
-            ROTATE_UP -> move { pitch = (pitch + 15f).coerceAtMost(89f) }
-            ROTATE_DOWN -> move { pitch = (pitch - 15f).coerceAtLeast(-89f) }
-            ZOOM_IN -> move { zoom = (zoom * 1.2f).coerceAtMost(4.5f) }
-            ZOOM_OUT -> move { zoom = (zoom / 1.2f).coerceAtLeast(0.55f) }
+            ROTATE_LEFT -> change { drag(-15f, 0f) }
+            ROTATE_RIGHT -> change { drag(15f, 0f) }
+            ROTATE_UP -> change { drag(0f, 15f) }
+            ROTATE_DOWN -> change { drag(0f, -15f) }
+            ZOOM_IN -> change { zoomBy(1.2f) }
+            ZOOM_OUT -> change { zoomBy(1 / 1.2f) }
             else -> return super.performAccessibilityAction(action, arguments)
         }
         return true
     }
 
-    fun reset() = move {
-        pitch = 15f
-        yaw = -20f
-        zoom = 1f
+    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) = start(surface)
+
+    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+        frames?.resize(width, height) ?: start(surface)
     }
 
-    private fun move(change: ModelRenderer.() -> Unit) {
-        queueEvent { render.change() }
-        requestRender()
+    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+        stop()
+        return true
+    }
+
+    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+
+    private fun start(surface: SurfaceTexture) {
+        if (resumed && failures < 2 && frames == null && width > 0 && height > 0) frames = Frames(surface, width, height)
+    }
+
+    private fun stop() {
+        frames?.close()
+        frames = null
+    }
+
+    // A driver can lose the context at any time, so the first failure only starts over.
+    private fun failed(source: Frames) {
+        if (frames !== source) return
+        failures++
+        stop()
+        if (failures < 2) surfaceTexture?.let(::start) else issue()
+    }
+
+    private inner class Frames(surface: SurfaceTexture, private var width: Int, private var height: Int) {
+        private val thread = HandlerThread("Stage GL").apply { start() }
+        private val handler = Handler(thread.looper)
+        private var egl: Egl? = null
+        private var renderer: StageRenderer? = null
+        private var previous = 0L
+        private var redraws = 0
+        private var picture: ((Bitmap) -> Unit)? = null
+        @Volatile private var closed = false
+        private val tick = Choreographer.FrameCallback { guarded { draw() } }
+        private val wake = Runnable { guarded { schedule() } }
+
+        init {
+            handler.post {
+                guarded {
+                    egl = Egl(surface, width, height)
+                    val renderer = StageRenderer().also { renderer = it }
+                    draw() // the empty stage shows at once, a large model takes a moment
+                    renderer.load(load())
+                    previous = 0
+                    schedule()
+                }
+            }
+        }
+
+        fun post(change: () -> Unit) {
+            handler.post {
+                guarded {
+                    advance()
+                    change()
+                    schedule()
+                }
+            }
+        }
+
+        // The buffer in flight still has the old size, so one frame is not enough.
+        fun resize(width: Int, height: Int) = post {
+            this.width = width
+            this.height = height
+            redraws = 2
+        }
+
+        fun photo(done: (Bitmap) -> Unit) = post { picture = done }
+
+        fun show(load: () -> Glb) = post {
+            renderer?.load(load())
+            previous = 0 // reading the file took a while; the arrival starts now
+            motion.arrive()
+        }
+
+        private fun schedule() {
+            handler.removeCallbacks(wake)
+            Choreographer.getInstance().run {
+                removeFrameCallback(tick)
+                postFrameCallback(tick)
+            }
+        }
+
+        private fun advance(): Long? {
+            val now = SystemClock.uptimeMillis()
+            val seconds = if (previous == 0L) 0f else (now - previous) / 1000f
+            previous = now
+            return motion.step(seconds)
+        }
+
+        private fun draw() {
+            val pause = advance()
+            checkNotNull(renderer).run {
+                val ring = motion.ring.takeIf { hopping || opening && it > 0 }
+                draw(width, height, stage, motion, if (hopping || opening) 0.74f else if (width > height) 0.84f else 1f, ring, steady = opening)
+                picture?.let {
+                    picture = null
+                    it(read(width, height))
+                }
+            }
+            checkNotNull(egl).swap()
+            val large = motion.zoom > 1.15f
+            if (large != enlarged) {
+                enlarged = large
+                this@ModelView.post { onZoom(large) }
+            }
+            if (redraws > 0) redraws--
+            if (pause == 0L || redraws > 0) schedule()
+            else if (pause != null) {
+                handler.removeCallbacks(wake)
+                handler.postDelayed(wake, pause)
+            }
+        }
+
+        private fun guarded(work: () -> Unit) {
+            if (closed) return
+            try {
+                work()
+            } catch (error: Exception) { // a damaged file must not crash the app
+                closed = true
+                android.util.Log.w("Vt3D", "Stage failed", error)
+                this@ModelView.post { failed(this) }
+            }
+        }
+
+        fun close() {
+            closed = true
+            handler.removeCallbacksAndMessages(null)
+            handler.post {
+                Choreographer.getInstance().removeFrameCallback(tick)
+                egl?.close()
+            }
+            thread.quitSafely()
+            // TextureView releases the SurfaceTexture next, so wait for EGL, but never long enough to freeze the UI.
+            thread.join(500)
+        }
     }
 
     private companion object {
@@ -77,221 +304,7 @@ internal class ModelView(
         const val ZOOM_IN = 0x01100005
         const val ZOOM_OUT = 0x01100006
         val actions = mapOf(ROTATE_LEFT to "Putar ke kiri", ROTATE_RIGHT to "Putar ke kanan",
-            ROTATE_UP to "Putar ke atas", ROTATE_DOWN to "Putar ke bawah",
+            ROTATE_UP to "Lihat dari atas", ROTATE_DOWN to "Lihat dari depan",
             ZOOM_IN to "Perbesar", ZOOM_OUT to "Perkecil")
-    }
-}
-
-internal class ModelGestures(
-    private val view: View, private val move: (ModelRenderer.() -> Unit) -> Unit
-) {
-    private val context = view.context
-    private val scaleGesture = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-        override fun onScale(detector: ScaleGestureDetector): Boolean {
-            val factor = detector.scaleFactor
-            move { zoom = (zoom * factor).coerceIn(0.55f, 4.5f) }
-            return true
-        }
-    })
-    private val dragGesture = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onDown(event: MotionEvent): Boolean = true
-
-        override fun onScroll(first: MotionEvent?, last: MotionEvent, dx: Float, dy: Float): Boolean {
-            if (last.pointerCount != 1 || scaleGesture.isInProgress) return false
-            val step = 180f / minOf(view.width, view.height).coerceAtLeast(1)
-            move {
-                yaw -= dx * step
-                pitch = (pitch - dy * step).coerceIn(-89f, 89f)
-            }
-            return true
-        }
-    })
-
-    fun onTouchEvent(event: MotionEvent): Boolean {
-        scaleGesture.onTouchEvent(event)
-        dragGesture.onTouchEvent(event)
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) view.parent?.requestDisallowInterceptTouchEvent(true)
-        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-            view.parent?.requestDisallowInterceptTouchEvent(false)
-        }
-        return true
-    }
-}
-
-internal class ModelRenderer(
-    private val load: () -> Glb, private val dark: Boolean, private val background: Int? = null,
-    private val issue: (String) -> Unit
-) : GLSurfaceView.Renderer {
-    var pitch = 15f
-    var yaw = -20f
-    var zoom = 1f
-    var spin = 0f
-    var hop = 0f
-    private var aspect = 1f
-    private lateinit var glb: Glb
-    private var program = 0
-    private var matrixUniform = 0
-    private var colorUniform = 0
-    private val parts = mutableListOf<DrawPart>()
-    private val projection = FloatArray(16)
-    private val world = FloatArray(16)
-    private val viewProjection = FloatArray(16)
-    private val matrix = FloatArray(16)
-    private val ids = IntArray(1)
-
-    override fun onSurfaceCreated(unused: GL10?, config: EGLConfig?) {
-        parts.clear()
-        if (background != null) {
-            glClearColor(Color.red(background) / 255f, Color.green(background) / 255f,
-                Color.blue(background) / 255f, 1f)
-        } else if (dark) glClearColor(0.09f, 0.13f, 0.13f, 1f) else glClearColor(0.87f, 0.91f, 0.89f, 1f)
-        glEnable(GL_DEPTH_TEST)
-        try {
-            glb = load()
-            program = glCreateProgram()
-            val vertex = shader(GL_VERTEX_SHADER, VERTEX)
-            val fragment = shader(GL_FRAGMENT_SHADER, FRAGMENT)
-            glAttachShader(program, vertex)
-            glAttachShader(program, fragment)
-            glLinkProgram(program)
-            glDeleteShader(vertex)
-            glDeleteShader(fragment)
-            glGetProgramiv(program, GL_LINK_STATUS, ids, 0)
-            check(ids[0] == GL_TRUE)
-            glUseProgram(program)
-            glUniform1i(glGetUniformLocation(program, "atlas"), 0)
-            matrixUniform = glGetUniformLocation(program, "mvp")
-            colorUniform = glGetUniformLocation(program, "tint")
-            glGetIntegerv(GL_MAX_TEXTURE_SIZE, ids, 0)
-            val limit = minOf(ids[0], 2048)
-            val textures = mutableMapOf<Int?, Int>()
-            for (part in glb.parts) {
-                val texture = textures.getOrPut(part.image) {
-                    createTexture(part.image?.let(glb::image), limit)
-                }
-                glGenVertexArrays(1, ids, 0)
-                val vao = ids[0]
-                glBindVertexArray(vao)
-                attribute(0, 3, part.position)
-                if (part.uv != null) attribute(1, 2, part.uv)
-                part.indices?.let { buffer(GL_ELEMENT_ARRAY_BUFFER, it) }
-                glBindVertexArray(0)
-                parts += DrawPart(vao, texture, part)
-            }
-            check(glGetError() == GL_NO_ERROR)
-        } catch (_: Exception) {
-            parts.clear()
-            issue("Model tidak dapat dibuka di penampil 3D.")
-        }
-    }
-
-    override fun onSurfaceChanged(unused: GL10?, width: Int, height: Int) {
-        aspect = width.toFloat() / height.coerceAtLeast(1)
-        glViewport(0, 0, width, height)
-    }
-
-    override fun onDrawFrame(unused: GL10?) {
-        glClear(GL_COLOR_BUFFER_BIT or GL_DEPTH_BUFFER_BIT)
-        if (parts.isEmpty()) return
-        val verticalHalf = Math.toRadians(20.0)
-        val half = minOf(verticalHalf, atan(tan(verticalHalf) * aspect.coerceAtLeast(0.01f)))
-        val distance = 1.13f / sin(half).toFloat() / zoom
-        Matrix.perspectiveM(projection, 0, 40f, aspect.coerceAtLeast(0.01f), 0.03f, distance + 5f)
-        Matrix.setIdentityM(world, 0)
-        Matrix.translateM(world, 0, 0f, hop, -distance)
-        Matrix.rotateM(world, 0, pitch, 1f, 0f, 0f)
-        Matrix.rotateM(world, 0, yaw + spin, 0f, 1f, 0f)
-        val inverse = 1f / glb.radius
-        Matrix.scaleM(world, 0, inverse, inverse, inverse)
-        Matrix.translateM(world, 0, -glb.center[0], -glb.center[1], -glb.center[2])
-        Matrix.multiplyMM(viewProjection, 0, projection, 0, world, 0)
-
-        glUseProgram(program)
-        glActiveTexture(GL_TEXTURE0)
-        for ((vao, texture, part) in parts) {
-            Matrix.multiplyMM(matrix, 0, viewProjection, 0, part.transform, 0)
-            glUniformMatrix4fv(matrixUniform, 1, false, matrix, 0)
-            glUniform4fv(colorUniform, 1, part.color, 0)
-            glBindTexture(GL_TEXTURE_2D, texture)
-            glBindVertexArray(vao)
-            val index = part.indices
-            if (index != null) glDrawElements(GL_TRIANGLES, index.count, index.component, 0)
-            else glDrawArrays(GL_TRIANGLES, 0, part.position.count)
-        }
-        glBindVertexArray(0)
-    }
-
-    private fun shader(type: Int, source: String): Int {
-        val shader = glCreateShader(type)
-        glShaderSource(shader, source)
-        glCompileShader(shader)
-        glGetShaderiv(shader, GL_COMPILE_STATUS, ids, 0)
-        check(ids[0] == GL_TRUE)
-        return shader
-    }
-
-    private fun attribute(index: Int, components: Int, accessor: Glb.Accessor) {
-        buffer(GL_ARRAY_BUFFER, accessor)
-        glEnableVertexAttribArray(index)
-        glVertexAttribPointer(index, components, accessor.component, accessor.normalized, accessor.stride, 0)
-    }
-
-    private fun buffer(target: Int, accessor: Glb.Accessor) {
-        glGenBuffers(1, ids, 0)
-        glBindBuffer(target, ids[0])
-        glBufferData(target, accessor.data.remaining(), accessor.data, GL_STATIC_DRAW)
-    }
-
-    private fun createTexture(bytes: ByteArray?, limit: Int): Int {
-        glGenTextures(1, ids, 0)
-        val texture = ids[0]
-        glBindTexture(GL_TEXTURE_2D, texture)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT)
-        if (bytes == null) {
-            val white = ByteBuffer.allocateDirect(4).putInt(-1).apply { rewind() }
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white)
-        } else {
-            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-            require(limit > 0 && opts.outWidth > 0 && opts.outHeight > 0)
-            var sample = 1
-            while ((maxOf(opts.outWidth, opts.outHeight) + sample - 1) / sample > limit) sample *= 2
-            opts.inJustDecodeBounds = false
-            opts.inSampleSize = sample
-            val bitmap = checkNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts))
-            try {
-                GLUtils.texImage2D(GL_TEXTURE_2D, 0, bitmap, 0)
-            } finally {
-                bitmap.recycle()
-            }
-        }
-        glGenerateMipmap(GL_TEXTURE_2D)
-        return texture
-    }
-
-    private data class DrawPart(val vao: Int, val texture: Int, val part: Glb.Part)
-
-    private companion object {
-        const val VERTEX = """#version 300 es
-layout(location = 0) in vec3 position;
-layout(location = 1) in vec2 uv;
-uniform mat4 mvp;
-out vec2 texcoord;
-void main() {
-    texcoord = uv;
-    gl_Position = mvp * vec4(position, 1.0);
-}"""
-        const val FRAGMENT = """#version 300 es
-precision mediump float;
-in vec2 texcoord;
-uniform sampler2D atlas;
-uniform vec4 tint;
-out vec4 color;
-void main() {
-    color = texture(atlas, texcoord) * tint;
-}"""
     }
 }

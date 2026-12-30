@@ -47,11 +47,14 @@ import java.util.Locale
 
 internal data class CaptureUi(
     val caption: String,
+    val title: String = "",
+    val time: String = "",
     val canStart: Boolean = false,
     val canFinish: Boolean = false,
     val busy: Boolean = false,
-    val turn: Int? = null,
-    val fast: Boolean = false
+    val lap: Int = 0,
+    val part: Float? = null,
+    val leftward: Boolean = false
 )
 
 @ExperimentalCamera2Interop
@@ -98,8 +101,7 @@ internal class CaptureSession(
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
     }
 
-    /** Percent of the circle covered, only when it is known and clearly short of a full one. */
-    fun shortTurn() = orbit.takeIf { it.started && it.degrees < ENOUGH_TURN }?.percent
+    fun shortfall() = orbit.takeIf { recording != null }?.shortfall()
 
     init {
         registry.currentState = Lifecycle.State.CREATED
@@ -302,10 +304,9 @@ internal class CaptureSession(
                     is VideoRecordEvent.Start, is VideoRecordEvent.Status -> {
                         if (!finishing && !closed) {
                             val seconds = event.recordingStats.recordedDurationNanos / 1_000_000_000
-                            val time = String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60)
-                            val turn = orbit.takeIf { it.started }?.percent
-                            update(CaptureUi("$time · ${orbit.hint(seconds)}", canFinish = true, busy = true,
-                                turn = turn, fast = orbit.fast))
+                            val time = String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60)
+                            update(CaptureUi(orbit.hint(seconds), orbit.title(), time, canFinish = true, busy = true,
+                                lap = orbit.lap, part = orbit.lapPart, leftward = orbit.leftward))
                             if (context.filesDir.usableSpace < FREE_RESERVE) {
                                 note = "Video dihentikan karena ruang penyimpanan hampir habis."
                                 stop()
@@ -314,7 +315,7 @@ internal class CaptureSession(
                     }
                 }
             }
-        update(CaptureUi("Mulai merekam…", canFinish = true, busy = true))
+        update(CaptureUi("Mulai merekam…", "Merekam", canFinish = true, busy = true))
     }
 
     private fun finalizeVideo(session: Draft, partial: File, event: VideoRecordEvent.Finalize) {
@@ -335,7 +336,7 @@ internal class CaptureSession(
                 event.hasError() -> "Video disimpan sampai kamera berhenti merekam."
                 else -> ""
             }
-            val short = shortTurn()?.let { "Putaran baru $it%. Bagian yang belum terekam bisa hilang dari model." }
+            val short = orbit.shortfall()?.let { (title, cost) -> "$title. $cost" }
             if (!closed) complete(session, listOfNotNull(message.ifBlank { null }, short).joinToString(" "))
         } else if (!closed) {
             if (!valid) partial.delete()
@@ -423,11 +424,12 @@ internal class CaptureSession(
         val text = when {
             finishing -> "Menyimpan rekaman…"
             note.isNotBlank() -> note
-            type == "photos" && (photoCount > 0 || streaming) -> "$photoCount / $PHOTO_LIMIT foto"
+            type == "photos" && (photoCount > 0 || streaming) -> "$photoCount dari $PHOTO_LIMIT foto"
             streaming -> "Siap merekam"
             else -> "Membuka kamera…"
         }
-        update(CaptureUi(text, foreground && streaming && !isBusy(), photoCount > 0 || photoRunning, isBusy()))
+        update(CaptureUi(text, canStart = foreground && streaming && !isBusy(),
+            canFinish = photoCount > 0 || photoRunning, busy = isBusy()))
     }
 
     private companion object {

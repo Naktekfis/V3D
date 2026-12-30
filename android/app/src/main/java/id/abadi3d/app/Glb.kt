@@ -12,7 +12,7 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
-import kotlin.math.sqrt
+import kotlin.math.hypot
 
 internal class Glb private constructor(private val data: ByteBuffer) {
     constructor(file: File) : this(RandomAccessFile(file, "r").use {
@@ -30,7 +30,12 @@ internal class Glb private constructor(private val data: ByteBuffer) {
     private val binary: ByteBuffer
     val parts: List<Part>
     val center: FloatArray
-    val radius: Float
+    val floor: Float
+    val height: Float
+    /** Farthest vertex from the vertical axis through [center]. */
+    val reach: Float
+    /** Centre and half size, along x and z, of what touches the floor. */
+    val foot: FloatArray
 
     init {
         require(data.getInt(0) == 0x46546C67 && data.getInt(4) == 2 && data.getInt(8) == data.capacity())
@@ -93,27 +98,44 @@ internal class Glb private constructor(private val data: ByteBuffer) {
         require(output.isNotEmpty())
         parts = output
 
-        val minimum = FloatArray(3) { Float.POSITIVE_INFINITY }
-        val maximum = FloatArray(3) { Float.NEGATIVE_INFINITY }
+        val points = FloatArray(3 * parts.sumOf { it.position.count })
         val xyz = floatArrayOf(0f, 0f, 0f, 1f)
         val transformed = FloatArray(4)
+        var filled = 0
         for (part in parts) {
             val position = part.position
             for (index in 0 until position.count) {
                 for (axis in 0..2) xyz[axis] = position.data.getFloat(index * position.stride + axis * 4)
                 Matrix.multiplyMV(transformed, 0, part.transform, 0, xyz, 0)
-                for (axis in minimum.indices) {
-                    minimum[axis] = minOf(minimum[axis], transformed[axis])
-                    maximum[axis] = maxOf(maximum[axis], transformed[axis])
-                }
+                transformed.copyInto(points, filled, 0, 3)
+                filled += 3
             }
         }
+        val (minimum, maximum) = bounds(points, Float.POSITIVE_INFINITY)
         center = FloatArray(3) { (minimum[it] + maximum[it]) / 2 }
-        radius = sqrt(minimum.indices.sumOf { axis ->
-            val extent = (maximum[axis] - minimum[axis]).toDouble() / 2
-            extent * extent
-        }).toFloat()
-        require(radius.isFinite() && radius > 0f && center.all(Float::isFinite))
+        floor = minimum[1]
+        height = maximum[1] - floor
+        var farthest = 0f
+        for (at in points.indices step 3) {
+            farthest = maxOf(farthest, hypot(points[at] - center[0], points[at + 2] - center[2]))
+        }
+        reach = farthest
+        require(center.all(Float::isFinite) && height.isFinite() && reach.isFinite() && maxOf(height, reach) > 0f)
+        val (from, to) = bounds(points, floor + 0.12f * height)
+        foot = floatArrayOf((from[0] + to[0]) / 2, (from[2] + to[2]) / 2, (to[0] - from[0]) / 2, (to[2] - from[2]) / 2)
+    }
+
+    private fun bounds(points: FloatArray, below: Float): Pair<FloatArray, FloatArray> {
+        val minimum = FloatArray(3) { Float.POSITIVE_INFINITY }
+        val maximum = FloatArray(3) { Float.NEGATIVE_INFINITY }
+        for (at in points.indices step 3) {
+            if (points[at + 1] > below) continue
+            for (axis in 0..2) {
+                minimum[axis] = minOf(minimum[axis], points[at + axis])
+                maximum[axis] = maxOf(maximum[axis], points[at + axis])
+            }
+        }
+        return minimum to maximum
     }
 
     fun image(index: Int): ByteArray {

@@ -46,13 +46,13 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
             return if (store.delete(id)) Result.success() else Result.retry()
         }
         if (!item.deleting && item.state in listOf("ready", "failed")) return Result.success()
-        val settings = Settings.read(applicationContext)
-        if (settings.validate() != null) {
-            mark(item, "unconfigured", "Atur alamat server, token, dan sidik jari.")
-            return Result.success()
-        }
         val deadline = SystemClock.elapsedRealtime() + TimeUnit.MINUTES.toMillis(8)
         try {
+            val settings = Access.enter(applicationContext)
+            if (settings == null) {
+                mark(item, "unconfigured", "${notAllowed.first} ${notAllowed.second}")
+                return Result.success()
+            }
             val server = Server(applicationContext, settings)
             if (!item.remoteStarted) {
                 if (permittedNetwork(applicationContext, settings.mobile) == null) throw WaitingForNetwork()
@@ -101,7 +101,7 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
             }
             return when (remote.getString("state")) {
                 "queued" -> {
-                    mark(item, "queued", offset = item.total)
+                    mark(item, "queued", offset = item.total, ahead = remote.optInt("ahead", -1))
                     Result.retry()
                 }
                 "running" -> {
@@ -122,10 +122,8 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
             }
         } catch (_: WaitingForNetwork) {
             mark(item, "waiting_network")
-        } catch (error: SSLHandshakeException) {
-            val mismatch = generateSequence<Throwable>(error) { it.cause }.any { it is PinRejected }
-            mark(item, "blocked", if (mismatch) "Sidik jari sertifikat berbeda. Periksa Pengaturan."
-                else "Sertifikat TLS tidak dapat diverifikasi. Periksa Pengaturan.")
+        } catch (_: SSLHandshakeException) {
+            mark(item, "blocked", "${notAllowed.first} ${notAllowed.second}")
             return Result.success()
         } catch (error: ServerError) {
             val terminal = error.status in listOf(400, 401, 403, 404, 409, 413, 416)
@@ -137,9 +135,9 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
             mark(item, state, error.display())
             return if (terminal) Result.success() else Result.retry()
         } catch (_: InvalidResponse) {
-            mark(item, "server_error", "Respons server tidak sesuai. Aplikasi akan mencoba lagi.")
+            mark(item, "server_error", "Sedang ada gangguan. Aplikasi akan mencoba lagi.")
         } catch (_: JSONException) {
-            mark(item, "server_error", "Respons server tidak sesuai. Aplikasi akan mencoba lagi.")
+            mark(item, "server_error", "Sedang ada gangguan. Aplikasi akan mencoba lagi.")
         } catch (_: IOException) {
             if (!isStopped) mark(item, "waiting_server")
         }
@@ -205,8 +203,11 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
         return if (saved?.deleting == true) Result.retry() else Result.success()
     }
 
-    private fun mark(item: Item, state: String, message: String = "", stage: String = "", offset: Long? = null) {
-        store.change(item.id) { it.copy(state = state, message = message, stage = stage, offset = offset ?: it.offset) }
+    private fun mark(item: Item, state: String, message: String = "", stage: String = "", offset: Long? = null,
+                     ahead: Int = -1) {
+        store.change(item.id) {
+            it.copy(state = state, message = message, stage = stage, offset = offset ?: it.offset, ahead = ahead)
+        }
     }
 
     private fun notifyReady(item: Item) {

@@ -32,21 +32,6 @@ class OrbitTest {
     }
 
     @Test
-    fun guideFitsPortraitPreviewWhenLargeTextMakesThePaneWide() {
-        val corners = guideCorners(1080, 720, 4f / 3, landscape = false)
-        assertEquals(307.8f, corners.left, 0.1f)
-        assertEquals(37.8f, corners.top, 0.1f)
-        assertEquals(48.6f, corners.arm, 0.1f)
-    }
-
-    @Test
-    fun guideFitsLandscapePreviewEvenInATallPane() {
-        val corners = guideCorners(700, 1000, 16f / 9, landscape = true)
-        assertEquals(27.56f, corners.left, 0.1f)
-        assertEquals(330.69f, corners.top, 0.1f)
-    }
-
-    @Test
     fun matrixHelperMatchesThePhone() {
         assertEquals(90f, cameraHeading(pose(90.0, 30.0))!!, 0.1f)
         assertEquals(30f, cameraPitch(pose(90.0, 30.0)), 0.1f)
@@ -57,9 +42,9 @@ class OrbitTest {
     fun slowFullCircleCountsAcrossTheWrap() {
         val orbit = Orbit()
         orbit.run(46.0, 8.0)
-        assertEquals(360f, orbit.degrees, 0.1f)
+        assertEquals(368f, orbit.degrees, 0.5f)
         assertFalse(orbit.fast)
-        assertEquals("Satu putaran penuh. Boleh selesai atau putar sekali lagi", orbit.hint(46))
+        assertTrue(orbit.leftward)
     }
 
     @Test
@@ -119,16 +104,49 @@ class OrbitTest {
     @Test
     fun oneHintAtATimeBySeverity() {
         val orbit = Orbit()
-        assertEquals("Jaga benda utuh di dalam bingkai", orbit.hint(0))
-        assertEquals("Rekam 40 sampai 60 detik", orbit.hint(6))
+        assertEquals("Jaga benda utuh di layar", orbit.hint(0))
+        assertEquals("Kelilingi benda dua kali, pelan", orbit.hint(6))
         orbit.run(2.0, down = 5.0)
-        assertEquals("Angkat HP, lihat sedikit dari atas", orbit.hint(2))
+        assertEquals("Angkat HP sedikit", orbit.hint(2))
         orbit.run(2.0, 50.0, down = 5.0)
         assertEquals("Pelan sedikit", orbit.hint(6))
         orbit.run(3.0, down = 80.0)
         assertEquals("Turunkan HP sedikit", orbit.hint(9))
         // Two seconds, so the jump back down has left the speed window.
         orbit.run(2.0)
-        assertEquals("Kelilingi benda", orbit.hint(11))
+        assertEquals("Pelan, terus ke kiri", orbit.hint(11))
     }
+
+    @Test
+    fun threeLapsEachWithTheirOwnGoal() {
+        val orbit = Orbit()
+        assertEquals("Merekam", orbit.title())
+        orbit.run(10.1, -18.0, down = 20.0)
+        assertEquals("Putaran 1 dari 2", orbit.title())
+        assertEquals(0.5f, orbit.lapPart, 0.01f)
+        assertFalse(orbit.leftward)
+        assertEquals("Pelan, terus ke kanan", orbit.hint(10))
+        assertEquals("Baru 50% dari satu putaran", orbit.shortfall()!!.first)
+
+        orbit.run(12.0, -18.0, down = 20.0)
+        assertEquals("Putaran 2 dari 2", orbit.title())
+        // Twenty degrees was fine in the first lap; the second is there for the top.
+        assertEquals("Angkat HP, lihat bagian atasnya", orbit.hint(22))
+        assertEquals("Bagian atasnya belum lengkap", orbit.shortfall()!!.first)
+
+        orbit.run(17.0, -18.0, down = 45.0)
+        assertEquals(2, orbit.lap)
+        assertNull(orbit.shortfall())
+
+        orbit.run(4.0, -18.0)
+        assertEquals("Putaran 3, boleh berhenti", orbit.title())
+        assertEquals("Sudah cukup, lanjut kalau mau", orbit.hint(43))
+        orbit.run(25.0, -18.0)
+        assertEquals(3, orbit.lap)
+        assertEquals(1f, orbit.lapPart, 0f)
+        assertEquals("Lengkap, tekan untuk berhenti", orbit.hint(68))
+    }
+
+    @Test
+    fun stoppingBeforeAnythingIsKnownDoesNotWarn() = assertNull(Orbit().shortfall())
 }

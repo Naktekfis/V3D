@@ -46,6 +46,23 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            local.getProperty("release.store")?.let { storeFile = file(it) }
+            storePassword = local.getProperty("release.password")
+            keyAlias = "vt3d"
+            keyPassword = local.getProperty("release.password")
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig = signingConfigs["release"]
+            // Shared with others, so it must never carry the owner's own access.
+            buildConfigField("String", "PHONE_TOKEN", quoted(""))
+        }
+    }
+
     buildFeatures {
         buildConfig = true
     }
@@ -77,4 +94,11 @@ tasks.register<Copy>("exportApk") {
     from(layout.buildDirectory.file("outputs/apk/debug/app-debug.apk"))
     into(rootProject.layout.buildDirectory)
     rename { "abadi3d.apk" }
+}
+
+tasks.register<Copy>("exportRelease") {
+    dependsOn("assembleRelease")
+    from(layout.buildDirectory.file("outputs/apk/release/app-release.apk"))
+    into(rootProject.layout.buildDirectory)
+    rename { "vt3d.apk" }
 }

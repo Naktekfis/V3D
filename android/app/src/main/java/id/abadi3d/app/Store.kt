@@ -30,7 +30,9 @@ internal data class Item(
     val message: String = "",
     val modelBytes: Long = 0,
     val deleting: Boolean = false,
-    val metrics: JSONObject = JSONObject()
+    val metrics: JSONObject = JSONObject(),
+    val ahead: Int = -1, // jobs before this one in the queue, -1 when the server did not say
+    val look: Int = -1 // stage colours, -1 in files written before they existed
 ) {
     val total get() = sizes.sum()
 
@@ -39,7 +41,7 @@ internal data class Item(
         .put("sizes", JSONArray(sizes)).put("created", created).put("remoteId", remoteId)
         .put("remoteStarted", remoteStarted).put("state", state).put("stage", stage)
         .put("offset", offset).put("message", message).put("modelBytes", modelBytes)
-        .put("deleting", deleting).put("metrics", metrics)
+        .put("deleting", deleting).put("metrics", metrics).put("ahead", ahead).put("look", look)
 
     companion object {
         fun from(json: JSONObject): Item {
@@ -51,7 +53,8 @@ internal data class Item(
                 json.optBoolean("remoteStarted"), json.optString("state", "waiting"),
                 json.optString("stage"), json.optLong("offset"), json.optString("message"),
                 json.optLong("modelBytes"), json.optBoolean("deleting"),
-                json.optJSONObject("metrics") ?: JSONObject()
+                json.optJSONObject("metrics") ?: JSONObject(),
+                json.optInt("ahead", -1), json.optInt("look", -1)
             )
         }
     }
@@ -67,6 +70,7 @@ internal class Store(context: Context) {
     fun source(id: String) = File(folder(id), "source")
     fun model(id: String) = File(models, "$id.glb")
     fun thumb(id: String) = File(folder(id), "thumb.jpg")
+    fun sprite(id: String) = File(folder(id), "sprite.png")
     fun files(id: String) = source(id).listFiles { file ->
         file.isFile && (file.name == "video.mp4" || file.name.matches(photoFilename))
     }?.sortedBy { it.name }.orEmpty()
@@ -101,7 +105,7 @@ internal class Store(context: Context) {
         if (sizes.isEmpty() || sizes.any { it <= 0 } || sizes.sum() > JOB_LIMIT) {
             throw IOException("Ukuran rekaman tidak dapat dikirim.")
         }
-        val item = Item(draft.id, name, draft.type, preset, sizes)
+        val item = Item(draft.id, name, draft.type, preset, sizes, look = nextLook(all().map(Item::look)))
         write(item)
         draftFile.delete()
         item
@@ -118,6 +122,16 @@ internal class Store(context: Context) {
 
     fun change(id: String, update: (Item) -> Item): Item? = synchronized(lock) {
         item(id)?.let { update(it).also(::write) }
+    }
+
+    /** Gives objects from older versions their own stage colours, oldest first, once. */
+    fun assignLooks() = synchronized(lock) {
+        val used = all().map(Item::look).toMutableList()
+        all().filter { it.look !in stages.indices }.sortedBy(Item::created).forEach { item ->
+            val look = nextLook(used)
+            used += look
+            change(item.id) { it.copy(look = look) }
+        }
     }
 
     fun beginRemote(id: String): Item? = synchronized(lock) {

@@ -1,8 +1,19 @@
 <resources>
     <string name="app_name">Vt3D</string>
+    <!-- The wall of the opening stage, so starting never flashes white. -->
+    <color name="ground">#9ED3B8</color>
+    <color name="icon_ground">#C4DAE5</color>
     <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
-        <item name="android:fontFamily">sans</item>
-        <item name="android:colorAccent">#6BE3C6</item>
+        <item name="android:fontFamily">@font/gabarito</item>
+        <item name="android:colorAccent">#C4DAE5</item>
+        <item name="android:windowBackground">@color/ground</item>
         <item name="android:windowActionModeOverlay">true</item>
+    </style>
+    <style name="SheetTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowAnimationStyle">@android:style/Animation.Toast</item>
     </style>
 </resources>

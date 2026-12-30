@@ -1,6 +1,7 @@
 package id.abadi3d.app
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -24,17 +25,9 @@ internal data class Settings(
     val fingerprint: String,
     val mobile: Boolean
 ) {
-    fun validate(): String? {
-        if (lan.isBlank()) return "Masukkan alamat HTTPS server LAN."
-        if (listOf(lan, vpn).filter(String::isNotEmpty).any { !validUrl(it) }) {
-            return "Gunakan alamat HTTPS server tanpa jalur, misalnya https://nama-server:8443."
-        }
-        if (token.isBlank() || token.any { it.code !in 33..126 }) return "Masukkan token server."
-        if (!normalizedPin.matches(Regex("[0-9a-fA-F]{64}"))) {
-            return "Masukkan sidik jari SHA-256 sertifikat, 64 digit heksadesimal."
-        }
-        return null
-    }
+    /** Whether this build and this phone have everything needed to connect. */
+    val valid get() = lan.isNotBlank() && listOf(lan, vpn).filter(String::isNotEmpty).all(::validUrl) &&
+        token.isNotBlank() && token.all { it.code in 33..126 } && normalizedPin.matches(Regex("[0-9a-fA-F]{64}"))
 
     val normalizedPin get() = fingerprint.filterNot { it.isWhitespace() || it == ':' }
 
@@ -45,34 +38,37 @@ internal data class Settings(
             (uri.port == -1 || uri.port in 1..65535)
     }.getOrDefault(false)
 
-    fun save(context: Context): Boolean = context.getSharedPreferences("server", Context.MODE_PRIVATE)
-        .edit().putString("lan", lan).putString("vpn", vpn).putString("token", token)
-        .putString("fingerprint", fingerprint).putBoolean("mobile", mobile).commit()
-
     companion object {
-        fun read(context: Context): Settings {
-            val preferences = context.getSharedPreferences("server", Context.MODE_PRIVATE)
-            return Settings(
-                preferences.getString("lan", BuildConfig.SERVER_URL).orEmpty().trim(),
-                preferences.getString("vpn", BuildConfig.VPN_URL).orEmpty().trim(),
-                preferences.getString("token", BuildConfig.PHONE_TOKEN).orEmpty().trim(),
-                preferences.getString("fingerprint", BuildConfig.CERT_SHA256).orEmpty().trim(),
-                preferences.getBoolean("mobile", false)
-            )
-        }
+        private fun preferences(context: Context) = context.getSharedPreferences("server", Context.MODE_PRIVATE)
+
+        fun read(context: Context) = from(preferences(context))
+
+        /** Older versions also saved addresses here. Those are ignored: nobody could correct a stale one. */
+        fun from(preferences: SharedPreferences) = Settings(
+            BuildConfig.SERVER_URL.trim(), BuildConfig.VPN_URL.trim(),
+            preferences.getString("token", "").orEmpty().trim().ifEmpty { BuildConfig.PHONE_TOKEN.trim() },
+            BuildConfig.CERT_SHA256.trim(), preferences.getBoolean("mobile", false)
+        )
+
+        fun saveMobile(context: Context, allowed: Boolean) =
+            preferences(context).edit().putBoolean("mobile", allowed).commit()
     }
 }
 
 internal class WaitingForNetwork : IOException()
 internal class PinRejected : CertificateException()
-internal class InvalidResponse : IOException("Respons server tidak lengkap.")
+internal class InvalidResponse : IOException("Incomplete response")
 internal class ServerError(val status: Int, val body: JSONObject) : IOException(body.optString("message")) {
     fun display(): String = when (status) {
-        401, 403 -> "Token server ditolak. Periksa Pengaturan."
-        507 -> "Ruang server tidak cukup. Aplikasi akan mencoba lagi."
-        else -> message?.takeIf(String::isNotBlank)?.take(600) ?: "Server menolak permintaan (HTTP $status)."
+        401, 403 -> "${notAllowed.first} ${notAllowed.second}"
+        507 -> "Tempat pembuatan model sedang penuh. Aplikasi akan mencoba lagi."
+        else -> message?.takeIf(String::isNotBlank)?.take(600) ?: "Sedang ada gangguan (kode $status)."
     }
 }
+
+/** A connection cut during the handshake also arrives as an SSLHandshakeException, and that only means try later. */
+internal fun untrusted(error: SSLHandshakeException) =
+    generateSequence<Throwable>(error) { it.cause }.any { it is CertificateException }
 
 internal fun permittedNetwork(context: Context, mobile: Boolean): Network? {
     val manager = context.getSystemService(ConnectivityManager::class.java)
@@ -97,11 +93,6 @@ internal class Server(private val context: Context, private val settings: Settin
                 JSONObject(readText(connection.inputStream))
             }
         }
-    }
-
-    fun check() {
-        json("/health")
-        call("/jobs") { Unit }
     }
 
     fun upload(id: String, offset: Long, total: Long, bytes: ByteArray): Long {
@@ -149,7 +140,7 @@ internal class Server(private val context: Context, private val settings: Settin
                 connection.instanceFollowRedirects = false
                 connection.requestMethod = method
                 connection.connectTimeout = 2_500
-                connection.readTimeout = 15_000
+                connection.readTimeout = 30_000
                 connection.setRequestProperty("Authorization", "Bearer ${settings.token}")
                 connection.setRequestProperty("Accept-Encoding", "identity")
                 headers.forEach(connection::setRequestProperty)
@@ -172,7 +163,7 @@ internal class Server(private val context: Context, private val settings: Settin
             } catch (error: InvalidResponse) {
                 throw error
             } catch (error: SSLHandshakeException) {
-                tlsFailure = error
+                if (untrusted(error)) tlsFailure = error else lastFailure = IOException(error)
             } catch (error: IOException) {
                 lastFailure = error
             } finally {

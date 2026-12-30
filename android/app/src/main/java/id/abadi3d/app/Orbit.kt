@@ -1,12 +1,5 @@
 package id.abadi3d.app
 
-import android.content.Context
-import android.content.res.Configuration
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.RectF
-import android.view.View
 import kotlin.math.acos
 import kotlin.math.asin
 import kotlin.math.atan2
@@ -14,7 +7,9 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
-internal const val ENOUGH_TURN = 300f
+internal const val LAPS = 2
+private const val MOST_LAPS = 3
+private const val ENOUGH_TURN = 300f
 
 /** Compass direction of the back camera from a device-to-world rotation matrix, or null when it looks almost straight down. */
 internal fun cameraHeading(matrix: FloatArray): Float? {
@@ -50,8 +45,11 @@ internal class Orbit {
     var height = Height.GOOD
         private set
     val started get() = !last.isNaN()
-    val degrees get() = (high - low).coerceAtMost(360f)
-    val percent get() = (degrees / 3.6f).toInt()
+    val degrees get() = high - low
+    val lap get() = (degrees / 360).toInt().coerceAtMost(MOST_LAPS - 1) + 1
+    val lapPart get() = (degrees / 360 - (lap - 1)).coerceAtMost(1f)
+    /** Facing the object while the heading grows means walking to the left around it. */
+    val leftward get() = high > -low
 
     /** Takes a device-to-world rotation matrix. */
     fun add(matrix: FloatArray, millis: Long) {
@@ -63,7 +61,8 @@ internal class Orbit {
 
         val pitch = cameraPitch(matrix)
         val now = when {
-            pitch < if (height == Height.LOW) 15 else 10 -> Height.LOW
+            // The second lap is there to see the top of the object.
+            pitch < (if (lap == 2) 30 else 10) + (if (height == Height.LOW) 5 else 0) -> Height.LOW
             pitch > if (height == Height.HIGH) 70 else 75 -> Height.HIGH
             else -> Height.GOOD
         }
@@ -88,85 +87,35 @@ internal class Orbit {
         last = heading
     }
 
-    /** The one thing worth saying now: speed first, then height, then progress. */
-    fun hint(seconds: Long) = when {
-        fast -> "Pelan sedikit"
-        height == Height.LOW -> "Angkat HP, lihat sedikit dari atas"
-        height == Height.HIGH -> "Turunkan HP sedikit"
-        seconds < 5 -> "Jaga benda utuh di dalam bingkai"
-        percent == 100 -> "Satu putaran penuh. Boleh selesai atau putar sekali lagi"
-        started -> "Kelilingi benda"
-        else -> "Rekam 40 sampai 60 detik"
-    }
-}
-
-internal data class GuideCorners(val left: Float, val top: Float, val arm: Float)
-
-internal fun guideCorners(width: Int, height: Int, longSide: Float, landscape: Boolean): GuideCorners {
-    val ratio = if (landscape) longSide else 1 / longSide
-    val wide = min(width.toFloat(), height * ratio)
-    val tall = wide / ratio
-    val shortSide = min(wide, tall)
-    val inset = 0.07f * shortSide
-    return GuideCorners((width - wide) / 2 + inset, (height - tall) / 2 + inset, 0.09f * shortSide)
-}
-
-/** Thin corner marks inside the camera image, to keep the whole object in frame. */
-internal class GuideView(context: Context, private val longSide: Float) : View(context) {
-    private val density = resources.displayMetrics.density
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 1.5f * density
-        color = Color.argb(190, 255, 255, 255)
-        setShadowLayer(2 * density, 0f, 0f, Color.argb(160, 0, 0, 0))
+    fun title() = when {
+        !started -> "Merekam"
+        lap <= LAPS -> "Putaran $lap dari $LAPS"
+        else -> "Putaran $lap, boleh berhenti"
     }
 
-    override fun onDraw(canvas: Canvas) {
-        // The preview is fitted, not cropped, so the marks follow the image and not the black bars.
-        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val (left, top, arm) = guideCorners(width, height, longSide, landscape)
-        val right = width - left
-        val bottom = height - top
-        for ((x, dx) in listOf(left to arm, right to -arm)) {
-            for ((y, dy) in listOf(top to arm, bottom to -arm)) {
-                canvas.drawLine(x, y, x + dx, y, paint)
-                canvas.drawLine(x, y, x, y + dy, paint)
-            }
+    /** The one thing worth saying now: speed first, then height, then the way around. */
+    fun hint(seconds: Long): String {
+        val side = if (leftward) "kiri" else "kanan"
+        return when {
+            fast -> "Pelan sedikit"
+            height == Height.LOW && lap == 2 -> "Angkat HP, lihat bagian atasnya"
+            height == Height.LOW -> "Angkat HP sedikit"
+            height == Height.HIGH -> "Turunkan HP sedikit"
+            seconds < 5 -> "Jaga benda utuh di layar"
+            !started -> "Kelilingi benda dua kali, pelan"
+            lap > LAPS && lapPart == 1f -> "Lengkap, tekan untuk berhenti"
+            lap > LAPS -> "Sudah cukup, lanjut kalau mau"
+            lap == 2 -> "Bagian atas terlihat, terus ke $side"
+            else -> "Pelan, terus ke $side"
         }
     }
-}
 
-internal class RingView(context: Context) : View(context) {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
-    private val oval = RectF()
-    private var percent = 0
-    private var fast = false
-
-    fun show(percent: Int?, fast: Boolean) {
-        visibility = if (percent == null) GONE else VISIBLE
-        if (percent == null || percent == this.percent && fast == this.fast) return
-        this.percent = percent
-        this.fast = fast
-        contentDescription = "Putaran $percent persen"
-        invalidate()
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        val centre = width / 2f
-        val stroke = width * 0.09f
-        paint.style = Paint.Style.FILL
-        paint.color = Color.argb(150, 0, 0, 0)
-        canvas.drawCircle(centre, centre, centre, paint)
-        oval.set(stroke, stroke, width - stroke, height - stroke)
-        paint.style = Paint.Style.STROKE
-        paint.strokeWidth = stroke
-        paint.color = Color.argb(70, 255, 255, 255)
-        canvas.drawOval(oval, paint)
-        paint.color = Color.parseColor(if (fast) "#FFC46B" else "#8AE7C7")
-        canvas.drawArc(oval, -90f, percent * 3.6f, false, paint)
-        paint.style = Paint.Style.FILL
-        paint.color = Color.WHITE
-        paint.textSize = width * 0.24f
-        canvas.drawText("$percent%", centre, centre - (paint.ascent() + paint.descent()) / 2, paint)
+    /** What stopping now costs: a title and the consequence, or null when enough was recorded or nothing is known. */
+    fun shortfall(): Pair<String, String>? = when {
+        !started || degrees >= 360 + ENOUGH_TURN -> null
+        degrees < ENOUGH_TURN -> "Baru ${(degrees / 3.6f).toInt()}% dari satu putaran" to
+            "Sisi yang belum terekam bisa bolong atau hilang dari model."
+        else -> "Bagian atasnya belum lengkap" to
+            "Sekeliling benda sudah terekam. Tanpa putaran kedua, bagian atas model bisa kurang rapi."
     }
 }

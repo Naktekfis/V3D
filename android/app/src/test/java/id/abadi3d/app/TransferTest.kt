@@ -3,8 +3,6 @@ package id.abadi3d.app
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -13,6 +11,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import javax.net.ssl.SSLHandshakeException
 
 class TransferTest {
     @get:Rule
@@ -56,17 +55,44 @@ class TransferTest {
         val pin = List(32) { "AA" }.joinToString(":")
         val settings = Settings("https://10.0.2.2:8443/", "https://example.net:8443", "test-token", pin, false)
         assertEquals("AA".repeat(32), settings.normalizedPin)
-        assertNull(settings.validate())
-        assertNotNull(settings.copy(lan = "", token = "", fingerprint = "").validate())
-        assertNotNull(settings.copy(lan = "http://10.0.2.2").validate())
-        assertNotNull(settings.copy(vpn = "https://example.net/v1").validate())
-        assertNotNull(settings.copy(token = "test token").validate())
-        assertNotNull(settings.copy(fingerprint = pin.dropLast(1)).validate())
+        assertTrue(settings.valid)
+        assertFalse(settings.copy(lan = "", token = "", fingerprint = "").valid)
+        assertFalse(settings.copy(lan = "http://10.0.2.2").valid)
+        assertFalse(settings.copy(vpn = "https://example.net/v1").valid)
+        assertFalse(settings.copy(token = "test token").valid)
+        assertFalse(settings.copy(fingerprint = pin.dropLast(1)).valid)
     }
 
     @Test
     fun chunkDigestUsesLowercaseSha256Hex() {
         assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
             sha256("abc".toByteArray()))
+    }
+
+    private fun preferences(values: Map<String, Any>) = java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader,
+        arrayOf(android.content.SharedPreferences::class.java)) { _, _, given -> values[given[0]] ?: given[1] }
+        as android.content.SharedPreferences
+
+    // Plain comparisons, so a failure never prints what is in local.properties.
+    @Test
+    fun oldSavedAddressesAreIgnoredButTheTokenStays() {
+        val old = Settings.from(preferences(mapOf("lan" to "https://old:1", "vpn" to "https://old:2",
+            "fingerprint" to "old", "token" to " saved ", "mobile" to true)))
+        assertTrue(old.lan == BuildConfig.SERVER_URL.trim())
+        assertTrue(old.vpn == BuildConfig.VPN_URL.trim())
+        assertTrue(old.fingerprint == BuildConfig.CERT_SHA256.trim())
+        assertTrue(old.token == "saved")
+        assertTrue(old.mobile)
+        for (values in listOf(emptyMap(), mapOf("token" to " "))) {
+            val settings = Settings.from(preferences(values))
+            assertTrue(settings.token == BuildConfig.PHONE_TOKEN.trim())
+            assertFalse(settings.mobile)
+        }
+    }
+
+    @Test
+    fun aCutHandshakeIsNotARefusal() {
+        assertFalse(untrusted(SSLHandshakeException("connection closed")))
+        assertTrue(untrusted(SSLHandshakeException("chain").apply { initCause(PinRejected()) }))
     }
 }

@@ -1,16 +1,21 @@
+# System unit: the docker group is granted to this service only, not to the login user.
 [Unit]
-Description=abadi3d worker (preview)
-After=network-online.target
+Description=Vt3D worker (preview and detail)
+After=network-online.target docker.service
+Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=%h/abadi3d/server/private/worker.env
-ExecStart=/usr/bin/env python3 -B %h/abadi3d/server/worker.py --presets preview --work-dir %h/abadi3d/server/private/work-preview
-Restart=on-failure
-RestartSec=5
+User=tpt
+SupplementaryGroups=docker
+EnvironmentFile=/home/tpt/abadi3d/server/private/worker.env
+ExecStart=/usr/bin/python3 -B /home/tpt/abadi3d/server/worker.py --presets preview detail --work-dir /home/tpt/abadi3d/server/private/work
+Restart=always
+RestartSec=15
+Nice=10
 KillMode=control-group
 TimeoutStopSec=30
 UMask=0077
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

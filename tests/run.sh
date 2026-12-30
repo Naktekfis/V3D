@@ -29,6 +29,7 @@ for part in "${@:-all}"; do
             start "carving-$case" "$python" pipeline/tests/carving.py "$case"
         done
         start tracking "$python" pipeline/tests/tracking.py
+        start segmenter "$python" pipeline/tests/segmenter.py
     fi
     if [[ $part == android || $part == all ]]; then
         start android android/gradlew -p android --console=plain --no-daemon testDebugUnitTest

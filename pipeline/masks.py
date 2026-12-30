@@ -1,6 +1,8 @@
 """Object silhouettes from isnet-general-use on a crop that follows the object."""
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import cv2
@@ -12,21 +14,52 @@ from geometry import NO_OBJECT, nearest_point, outside_votes
 
 MODEL = Path(os.environ.get("ABADI3D_MODEL", Path(__file__).with_name("isnet-general-use.onnx")))
 ANCHORS = 8
+SIZE = 1024
 
 
 class Segmenter:
+    """Runs on the GPU when ABADI3D_GPU names the helper and its engine, otherwise on the CPU."""
+
     def __init__(self, threads):
-        options = onnxruntime.SessionOptions()
-        options.intra_op_num_threads = threads
-        # The arena would keep the peak of every layer for the whole stage.
-        options.enable_cpu_mem_arena = False
-        self.session = onnxruntime.InferenceSession(str(MODEL), options, providers=["CPUExecutionProvider"])
-        self.input = self.session.get_inputs()[0].name
+        self.threads = threads
+        self.session = None
+        command = os.environ.get("ABADI3D_GPU", "").split(":")
+        ready = len(command) == 2 and all(map(os.path.isfile, command))
+        self.gpu = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) if ready else None
+
+    def close(self):
+        if self.gpu:
+            self.gpu.kill()
+            self.gpu.communicate()
+        self.gpu = self.session = None
+
+    def on_gpu(self, batch):
+        try:
+            self.gpu.stdin.write(batch.tobytes())
+            self.gpu.stdin.flush()
+            score = np.frombuffer(self.gpu.stdout.read(4 * SIZE * SIZE), np.float32)
+        except OSError:
+            return None
+        return score.reshape(SIZE, SIZE) if score.size == SIZE * SIZE and np.isfinite(score).all() else None
+
+    def on_cpu(self, batch):
+        if not self.session:
+            options = onnxruntime.SessionOptions()
+            options.intra_op_num_threads = self.threads
+            # The arena would keep the peak of every layer for the whole stage.
+            options.enable_cpu_mem_arena = False
+            self.session = onnxruntime.InferenceSession(str(MODEL), options, providers=["CPUExecutionProvider"])
+        return self.session.run(None, {self.session.get_inputs()[0].name: batch})[0][0, 0]
 
     def __call__(self, image):
-        rgb = cv2.cvtColor(cv2.resize(image, (1024, 1024), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+        rgb = cv2.cvtColor(cv2.resize(image, (SIZE, SIZE), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
         batch = (rgb.astype(np.float32) / 255 - 0.5).transpose(2, 0, 1)[None]
-        score = self.session.run(None, {self.input: batch})[0][0, 0]
+        score = self.on_gpu(batch) if self.gpu else None
+        if score is None:
+            if self.gpu:
+                print("GPU segmentation failed, using the CPU", file=sys.stderr)
+                self.close()
+            score = self.on_cpu(batch)
         score = (score - score.min()) / max(1e-6, np.ptp(score))
         return cv2.resize((score * 255).astype(np.uint8), image.shape[1::-1], interpolation=cv2.INTER_LINEAR)
 

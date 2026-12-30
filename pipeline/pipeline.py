@@ -159,7 +159,7 @@ def reconstruct_capture(kind, source, preset, work):
         centre, radius, rough = locate(everything, images, segment, centre)
         views = everything.subset(pick_views(everything, images, centre, radius, settings.views))
         masks = segment_views(views, images, segment, rough)
-        del segment
+        segment.close()
         if len(views.names) < registered:
             compromises.append(f"Bentuk dan tekstur memakai {len(views.names)} bingkai terbaik dari berbagai sudut.")
     with metrics.stage("mesh"):

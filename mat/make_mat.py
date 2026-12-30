@@ -1,12 +1,14 @@
 """Generate the printable tracking mats as vector PDFs for A3 paper. Usage: make_mat.py [folder]
 
-The two A4 designs share one A3 sheet, to be cut in half.
+The two A4 designs share one A3 sheet, to be cut in half. The illustrated mat also comes on a single A4 page.
 """
 import sys
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+import art
 
 MM = 72 / 25.4
 PAGE = (420.0, 297.0)
@@ -107,11 +109,35 @@ def draw(name, tags):
     return "\n".join(ops).encode("latin-1")
 
 
-def pdf(stream):
+def draw_art(theme):
+    """The illustrated page as PDF operators, from the bottom left corner of its page."""
+    ops = []
+    for ink, points in art.page(theme):
+        path = " l ".join(f"{x * MM:.2f} {(art.HEIGHT - y) * MM:.2f}" for x, y in points)
+        ops.append(" ".join(f"{v / 255:.3f}" for v in art.rgb(ink)) + f" rg {path.replace(' l ', ' m ', 1)} l h f")
+    left, base = 12.0, 283.0
+    ops.append(" ".join(f"{v / 255:.3f}" for v in art.rgb("ink")) + " rg")
+    marks = [(left, base, 100, 0.4)] + [(left + i * 10 - (0.4 if i == 10 else 0), base - (4 if i % 5 == 0 else 2.5), 0.4,
+                                         4 if i % 5 == 0 else 2.5) for i in range(11)]
+    for x, y, w, h in marks:
+        ops.append(f"{x * MM:.3f} {(art.HEIGHT - y - h) * MM:.3f} {w * MM:.3f} {h * MM:.3f} re f")
+    ops.append(f"BT /F1 8 Tf {left * MM:.3f} {(art.HEIGHT - base - 4) * MM:.3f} Td "
+               "(100 mm  \\267  cetak skala 100%, kertas doff) Tj ET")
+    return "\n".join(ops).encode("latin-1")
+
+
+def side_by_side(left, right):
+    """Two A4 pages on one A3 sheet with a cutting line."""
+    middle, high = HALF[0] * MM, PAGE[1] * MM
+    cut = f"q 0.6 G 0.5 w [6 4] 0 d {middle:.3f} 0 m {middle:.3f} {high:.3f} l S Q\n".encode()
+    return cut + left + f"\nq 1 0 0 1 {middle:.3f} 0 cm\n".encode() + right + b"\nQ"
+
+
+def pdf(stream, page=PAGE):
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R /ViewerPreferences << /PrintScaling /None >> >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PAGE[0] * MM:.4f} {PAGE[1] * MM:.4f}] "
+        (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page[0] * MM:.4f} {page[1] * MM:.4f}] "
          "/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>").encode(),
         b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
@@ -133,8 +159,8 @@ if __name__ == "__main__":
             (folder / f"vt3d-alas-{mat}.pdf").write_bytes(pdf(draw(mat, tags)))
         else:
             halves.append(draw(mat, tags))
-    middle, high = HALF[0] * MM, PAGE[1] * MM
-    cut = f"q 0.6 G 0.5 w [6 4] 0 d {middle:.3f} 0 m {middle:.3f} {high:.3f} l S Q\n".encode()
-    left, right = halves
-    sheet = cut + left + f"\nq 1 0 0 1 {middle:.3f} 0 cm\n".encode() + right + b"\nQ"
-    (folder / "vt3d-alas-a4-potong-dua.pdf").write_bytes(pdf(sheet))
+    (folder / "vt3d-alas-a4-potong-dua.pdf").write_bytes(pdf(side_by_side(*halves)))
+    for name in art.art_files():
+        stream = draw_art(name.removeprefix("a4-ajaib-"))
+        (folder / f"vt3d-alas-{name}.pdf").write_bytes(pdf(stream, HALF))
+        (folder / f"vt3d-alas-{name}-a3-isi-dua.pdf").write_bytes(pdf(side_by_side(stream, stream)))

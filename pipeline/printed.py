@@ -244,8 +244,11 @@ def lighting(photo, drawn, inside):
 
 def locate_on_print(views, folder, aim):
     """Crop around regions that cover the print consistently above the mat."""
+    low, high = views.points.min(axis=0), views.points.max(axis=0)
+    short_side = min((high - low)[:2])
+    axis = np.float32([[*aim[:2], 0], [*aim[:2], short_side / 2]])
     matches = []
-    for i in np.unique(np.linspace(0, len(views.names) - 1, 8).astype(int)):
+    for i in np.linspace(0, len(views.names) - 1, min(24, len(views.names)), dtype=int):
         known = cv2.imread(str((folder / views.names[i]).with_suffix(".png")), cv2.IMREAD_GRAYSCALE)
         if known is None:
             continue
@@ -253,26 +256,48 @@ def locate_on_print(views, folder, aim):
         _, _, stats, centroids = cv2.connectedComponentsWithStats(np.uint8(known == OBJECT))
         x, y, w, h, area = stats.T
         keep = np.flatnonzero((x > 0) & (y > 0) & (x + w < width) & (y + h < height)
-                              & (area > 0.002 * known.size))
+                              & (area > 0.0004 * known.size))
         if not len(keep):
             continue
-        target, _ = views.project(i, aim[None].astype(np.float32))
-        distance = np.linalg.norm(centroids[keep] - target[0], axis=1)
-        best = keep[np.argmax(area[keep] / (1 + (distance / (0.12 * max(width, height))) ** 2))]
-        low = stats[best, :2]
-        span = stats[best, 2:4]
-        matches.append((i, low - 0.1 * span, low + 1.1 * span))
+        target, _ = views.project(i, axis)
+        along = target[1] - target[0]
+        offset = centroids[keep] - target[0]
+        fraction = np.clip(offset @ along / max(along @ along, 1), 0, 1)
+        distance = np.linalg.norm(offset - fraction[:, None] * along, axis=1)
+        cell = patch(views.matrices[i], views.eyes[i], axis.mean(axis=0))
+        best = keep[np.argmax(area[keep] / (1 + (distance / (4 * cell)) ** 2))]
+        if area[best] < 0.001 * known.size:
+            continue
+        lower = stats[keep, :2]
+        upper = lower + stats[keep, 2:4]
+        best_lower = stats[best, :2]
+        best_upper = best_lower + stats[best, 2:4]
+        gap = np.maximum(best_lower - upper, lower - best_upper).max(axis=1)
+        nearby = (gap <= 2 * cell) & (area[keep] >= 0.03 * area[best])
+        matches.append((i, lower[nearby].min(axis=0), upper[nearby].max(axis=0), cell))
     if len(matches) < 5:
         return None
-    low, high = views.points.min(axis=0), views.points.max(axis=0)
-    step = min((high - low)[:2]) / 48
+    # Compare apparent sizes at the same scale to drop partial views and stray foreground.
+    typical = np.median([(upper - lower) / cell for _, lower, upper, cell in matches], axis=0)
+    matches = [(i, lower, upper, cell) for i, lower, upper, cell in matches
+               if np.all(((upper - lower) / cell >= 0.6 * typical)
+                         & ((upper - lower) / cell <= 1.6 * typical))]
+    if len(matches) < 5:
+        return None
+    step = short_side / 48
     high[2] = max((high - low)[:2])
     points = grid_points(np.eye(3), np.zeros(3), low, np.ceil((high - low) / step).astype(int) + 1, step)
     count = np.zeros(len(points), np.uint8)
-    for i, lower, upper in matches:
+    for i, lower, upper, cell in matches:
+        pad = 0.1 * (upper - lower)
+        # From low angles the top can project beyond the mat, where there are no labels.
+        offset = views.eyes[i] - axis[0]
+        elevation = offset[2] / np.linalg.norm(offset)
+        lower = lower - pad - [0, max(0, 0.55 - elevation) * 12 * cell]
+        upper = upper + pad
         pixel, depth = views.project(i, points)
         count += (depth > 0) & ((pixel >= lower) & (pixel <= upper)).all(axis=1)
-    rough = points[count >= 0.8 * len(matches)]
+    rough = points[count > 0.75 * len(matches)]
     if len(rough) < 20:
         return None
     centre = (rough.min(axis=0) + rough.max(axis=0)) / 2

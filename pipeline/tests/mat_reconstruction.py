@@ -107,9 +107,32 @@ def test_crop():
                 assert iou > threshold
 
 
+def test_fragmented_crop():
+    views, masks, aim = scene(box())
+    labels = [np.uint8(mask > 127) * OBJECT for mask in masks]
+    for i, label in enumerate(labels):
+        rows = np.flatnonzero(label.any(axis=1))
+        middle = (rows[0] + rows[-1]) // 2
+        if i % 4 == 0:
+            label[:middle] = 0
+        else:
+            label[middle - 5:middle + 5] = 0
+    by_name = dict(zip(views.names, labels))
+    with patch("printed.cv2.imread", side_effect=lambda name, _: by_name[Path(name).name]):
+        crop = locate_on_print(views, Path("."), aim)
+    assert crop is not None
+    centre, radius, rough = crop
+    corners = box() + [*aim[:2], 0]
+    assert np.linalg.norm(centre[:2] - aim[:2]) < 10, centre
+    assert 45 < radius < 90, radius
+    assert np.all(rough.min(axis=0) <= corners.min(axis=0) + 5)
+    assert np.all(rough.max(axis=0) >= corners.max(axis=0) - 5)
+
+
 if __name__ == "__main__":
     requested = sys.argv[1:] or ["crop", "box", "dome", "cone"]
     if "crop" in requested:
         test_crop()
+        test_fragmented_crop()
     test_top([case for case in requested if case != "crop"])
     print("ok")

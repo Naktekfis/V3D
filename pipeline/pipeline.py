@@ -190,10 +190,14 @@ def reconstruct_capture(kind, source, preset, work):
         try:
             aim = centre
             centre, radius, rough = locate(everything, images, segment, centre)
-            if mat and centre[2] <= 0 and known.is_dir():
-                print_crop = locate_on_print(everything, known, aim)
-                if print_crop is not None:
-                    centre, radius, rough = print_crop
+            if mat and known.is_dir():
+                short_side = np.ptp(everything.points, axis=0)[:2].min()
+                # A mat-sized crop with substantial support below the mat is likely following the print.
+                if radius >= 0.6 * short_side and np.quantile(rough[:, 2], 0.1) < -0.2 * radius:
+                    candidate = locate_on_print(everything, known, aim)
+                    if candidate is not None and candidate[1] <= 0.7 * radius:
+                        print_crop = candidate
+                        centre, radius, rough = print_crop
             # Flat sides only come out at true size when some photo looks along them, so measure with every photo.
             limit = settings.mat_views if mat else settings.views
             views = everything.subset(pick_views(everything, images, centre, radius, limit))

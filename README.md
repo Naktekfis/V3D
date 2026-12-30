@@ -9,7 +9,8 @@ Film an object with an Android phone and get a clean low-poly 3D model back. The
 1. Install `v3d.apk` from the [releases](../../releases). Android 8.0 or later. There is no account and nothing to set up.
 2. Put the object on a table with some room around it and good light.
 3. Walk around it slowly, two loops, keeping the whole object in view. The app shows how far you are.
-4. Leave the rest to the app. Uploads wait for WiFi unless mobile data is allowed in the settings.
+4. Choose a mode: Kilat (fastest, simpler shape), Sedang (balanced) or Bagus (finest, slowest).
+5. Leave the rest to the app. Uploads wait for WiFi unless mobile data is allowed in the settings.
 
 A printed mat from [`mat/`](mat) is optional. With one of them under the object the app also shows its real size and volume; without a mat you only get the shape. With the mat you can also hold the phone still and turn the mat with the object on it. Print it at 100% and lay it completely flat. `v3d-alas-a4-potong-dua.pdf` holds two A4 mats on one A3 sheet, to be cut in half. The volume is that of the outer shape, so a cup counts as if it were full. Film the first loop low, almost level with the object, or a flat top comes out a little too tall.
 
@@ -25,7 +26,16 @@ What it does not do well: transparent, mirror-like or very thin objects; hollows
 | `jetson/` | Containers for a Jetson Nano and the switch between projects |
 | `mat/` | Printable tracking mats and their generator |
 
-The pipeline picks sharp frames, finds the camera positions (COLMAP, or the tags on the mat), cuts the object out of every frame (IS-Net), carves a solid shape from the outlines, then simplifies it and bakes the texture. There are three presets: `fast`, `preview` and `detail`. On a Jetson Nano 4 GB a preview took 8 and 11 minutes for two test videos, and just over 3 minutes on a mat. `fast` takes about half as long: 5 minutes 20 seconds instead of 11 minutes, and under 2 minutes on a mat.
+The pipeline picks sharp frames, finds the camera positions (COLMAP, or the tags on the mat), cuts the object out of every frame (IS-Net), carves a solid shape from the outlines, then simplifies it and bakes the texture. The modes in the app are the presets `fast` (Kilat), `preview` (Sedang) and `detail` (Bagus).
+
+Processing time on a Jetson Nano 4 GB, after the upload:
+
+| Preset | On a mat | Without a mat, measured before the latest speed-ups |
+|---|---|---|
+| `fast` | 1 min 53 s | 5 min 20 s |
+| `preview` | 3 min 14 s | 8 and 11 min |
+
+Recordings are processed one at a time, in the order they arrive.
 
 Phones register themselves on first start. Guests have daily limits, set at the top of `server/server.py`. `server/invite.py list` and `revoke` manage them.
 
@@ -62,8 +72,8 @@ You need Docker, Python 3 and OpenSSL. The commands start in the root of the rep
 
 ```sh
 sudo sh jetson/install.sh             # also after every update
-sudo sh jetson/project.sh off v3d    # free the memory for something else
-sudo sh jetson/project.sh on v3d     # stops the other project, then starts this one
+sudo sh jetson/project.sh off v3d     # free the memory for something else
+sudo sh jetson/project.sh on v3d      # stops the other project, then starts this one
 sudo sh jetson/project.sh status
 ```
 

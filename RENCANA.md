@@ -17,7 +17,6 @@ flowchart LR
   Q -->|Cepat| WJ[Worker Jetson]
   Q -->|Detail| WJ
   WJ --> P[Pipeline yang sama di Docker]
-  WL --> P
   P -->|GLB + metrik| S --> A
 ```
 

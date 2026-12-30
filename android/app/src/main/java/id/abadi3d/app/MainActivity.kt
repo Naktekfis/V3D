@@ -332,7 +332,8 @@ class MainActivity : Activity() {
             val button = action(label, primary = mode == key) { showCapture(key) }
             button.isEnabled = draft == null
             button.isSelected = key == mode
-            modes.addView(button, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+            modes.addView(button, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+                .apply { if (key == "video") marginEnd = dp(4) })
         }
         content.addView(modes)
         val live = PreviewView(this).apply {
@@ -437,8 +438,8 @@ class MainActivity : Activity() {
         name.filters = arrayOf(android.text.InputFilter.LengthFilter(100))
         content.addView(text("Kualitas model", 18, bold = true))
         val presets = RadioGroup(this).apply {
-            addView(choice("Cepat · dikerjakan server", PREVIEW_PRESET))
-            addView(choice("Detail · menunggu laptop menyala", DETAIL_PRESET))
+            addView(choice("Cepat · hasil lebih cepat selesai", PREVIEW_PRESET))
+            addView(choice("Detail · lebih halus, lebih lama", DETAIL_PRESET))
             check(if (detail) DETAIL_PRESET else PREVIEW_PRESET)
         }
         presetInput = presets
@@ -734,7 +735,7 @@ class MainActivity : Activity() {
                     else -> "Menunggu server"
                 }
             }
-            "queued" -> if (item.preset == "preview") "Menunggu giliran" else "Menunggu giliran di laptop"
+            "queued" -> "Menunggu giliran"
             "running" -> "Sedang diproses: ${stages[item.stage] ?: "menyiapkan model"}"
             "downloading" -> "Mengunduh model"
             "ready" -> if (validModel(item)) "Siap" else "Model perlu diunduh kembali"

@@ -1,0 +1,13 @@
+.laporan/
+.claude/
+.venv/
+__pycache__/
+build/
+.gradle/
+local.properties
+private/
+data/
+*.apk
+*.pem
+*.token
+.cache/

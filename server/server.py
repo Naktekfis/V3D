@@ -34,6 +34,9 @@ GUEST_DAILY = 10
 # A phone can register again, so these two bound what strangers can use up in a day.
 ALL_GUESTS_DAILY = 40
 REGISTRATIONS_DAILY = 50
+# Everyone on the internet arrives from the address of the tunnel, so no single address may take
+# the last connections: those stay free for the worker.
+SPARE_CLIENTS = 4
 INVITE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 INVITE_LENGTH = 12
 INVITE_SECONDS = 7 * DAY
@@ -294,7 +297,7 @@ class Store:
             """, (job["created"], job["id"])).fetchone()[0]
         return result
 
-    def space(self, extra, budget=True):
+    def space(self, extra, budget=True, guest=False):
         projected = extra + self.reserved
         if shutil.disk_usage(self.root).free - projected < self.args.free_bytes:
             raise no_space()
@@ -310,7 +313,8 @@ class Store:
                     total += self.result(job, name).stat().st_size
                 except FileNotFoundError:
                     pass
-        if total + projected > self.args.store_bytes:
+        # An announced upload already counts, so guests must leave a quarter for the owner.
+        if total + projected > self.args.store_bytes * (0.75 if guest else 1):
             raise no_space()
 
     def create(self, body, phone=OWNER):
@@ -352,7 +356,7 @@ class Store:
                 """, (phone,)).fetchone()[0]
                 if unfinished >= GUEST_UNFINISHED:
                     raise Error(429, "unfinished_limit", "Unfinished job limit reached")
-            self.space(total)
+            self.space(total, guest=phone != OWNER)
             job_id = secrets.token_hex(16)
             folder = self.root / job_id
             folder.mkdir(mode=0o700)
@@ -434,10 +438,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def extend_deadline(self):
         with self.server.active_lock:
-            for key, (wrapped, _) in self.server.active.items():
+            for key, (wrapped, _, peer) in self.server.active.items():
                 if wrapped is self.connection:
                     self.server.active[key] = (wrapped, time.monotonic()
-                                               + self.store.args.request_seconds)
+                                               + self.store.args.request_seconds, peer)
                     break
 
     def send_error(self, code, message=None, explain=None):
@@ -786,10 +790,12 @@ class Server(ThreadingMixIn, HTTPServer):
 
     def process_request(self, request, address):
         with self.active_lock:
-            if len(self.active) >= self.store.args.clients:
+            clients = self.store.args.clients
+            same = sum(peer == address[0] for _, _, peer in self.active.values())
+            if len(self.active) >= clients or same >= max(1, clients - SPARE_CLIENTS):
                 self.shutdown_request(request)
                 return
-            self.active[request] = (request, time.monotonic() + self.store.args.idle_seconds)
+            self.active[request] = (request, time.monotonic() + self.store.args.idle_seconds, address[0])
         try:
             super().process_request(request, address)
         except Exception:
@@ -803,7 +809,7 @@ class Server(ThreadingMixIn, HTTPServer):
             with self.active_lock:
                 wrapped = self.context.wrap_socket(request, server_side=True,
                                                    do_handshake_on_connect=False)
-                self.active[request] = (wrapped, self.active[request][1])
+                self.active[request] = (wrapped, *self.active[request][1:])
             with wrapped:
                 wrapped.do_handshake()
                 self.finish_request(wrapped, address)
@@ -833,7 +839,7 @@ class Server(ThreadingMixIn, HTTPServer):
     def service_actions(self):
         current = time.monotonic()
         with self.active_lock:
-            for request, deadline in self.active.values():
+            for request, deadline, _ in self.active.values():
                 if current >= deadline:
                     try:
                         request.shutdown(socket.SHUT_RDWR)

@@ -14,6 +14,7 @@ import select
 import shutil
 import signal
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -261,9 +262,19 @@ def read_stages(pipe, lease):
                     lease.changed.set()
 
 
+def open_output(path):
+    """Open a file the pipeline wrote. It may be hostile, so a link must not lead to our own files."""
+    file = os.fdopen(os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    info = os.fstat(file.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        file.close()
+        raise ValueError("Pipeline output is not a plain file")
+    return file
+
+
 def send_result(lease, file_path):
     lease.check()
-    with file_path.open("rb") as file:
+    with open_output(file_path) as file:
         checksum = hashlib.sha256()
         for part in iter(lambda: file.read(PUMP), b""):
             lease.check()
@@ -288,13 +299,13 @@ def failure(output, permanent):
     else:
         default = ("pipeline_error", "Pembuatan model gagal.")
     try:
-        with (output / "error.json").open("rb") as file:
+        with open_output(output / "error.json") as file:
             body = json.loads(file.read(PUMP))
         code, message = body["code"], body["message"]
         if (not isinstance(code, str) or not code or not isinstance(message, str)
                 or not message or len(message) > 1024 or (permanent and code not in PERMANENT)):
             code, message = default
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
         code, message = default
     return dict(permanent=permanent, code=code, message=message)
 

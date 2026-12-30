@@ -24,9 +24,9 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 from server import CHUNK, DAY, GUEST_DAILY, INVITE_SECONDS, MIB, PUMP
-from server import REDEEM_BURST, REDEEM_INTERVAL, Handler, Server, Store
+from server import REDEEM_BURST, REDEEM_INTERVAL, SPARE_CLIENTS, Handler, Server, Store
 from setup import provision
-from worker import Client, PinError, pipeline
+from worker import Client, PinError, failure, open_output, pipeline
 
 HERE = Path(__file__).resolve().parent
 PYTHON = sys.executable
@@ -445,6 +445,29 @@ class TestServer(unittest.TestCase):
         Server.service_actions(server)
         self.assertGreater(server.next_maintenance, 0)
 
+    def test_one_address_cannot_take_every_connection(self):
+        self.start("--clients", str(SPARE_CLIENTS + 2))
+        idle = [socket.create_connection(("127.0.0.1", self.port)) for _ in range(2)]
+        for connection in idle:
+            self.addCleanup(connection.close)
+        time.sleep(0.3)
+        with self.assertRaises(OSError):
+            self.req("GET", "/health")
+        other = http.client.HTTPSConnection("127.0.0.1", self.port, timeout=5, context=self.cert,
+                                            source_address=("127.0.0.2", 0))
+        self.addCleanup(other.close)
+        other.request("GET", "/v1/health", headers={"Authorization": "Bearer " + self.worker})
+        self.assertEqual(other.getresponse().status, 200)
+
+    def test_pipeline_output_must_be_a_plain_file(self):
+        secret = self.root / "secret"
+        secret.write_text('{"code":"bad_input","message":"secret"}')
+        (self.root / "error.json").symlink_to(secret)
+        self.assertNotIn("secret", failure(self.root, True)["message"])
+        os.link(str(secret), str(self.root / "model.glb"))
+        with self.assertRaises(ValueError):
+            open_output(self.root / "model.glb")
+
     def test_truncated_reply_is_a_network_error(self):
         @contextmanager
         def cut(*_, **__):
@@ -602,6 +625,14 @@ class TestAccess(unittest.TestCase):
             self.assertEqual(reply[0], 200)
         self.assertEqual(self.req("POST", job + "/finish", token=self.worker,
                                   headers={"X-Lease": lease})[0], 200)
+
+    def test_guests_leave_room_for_the_owner(self):
+        self.start()
+        self.args.store_bytes = 100 * MIB
+        guest = self.guest()
+        self.assertEqual(self.create("one", guest, 60 * MIB)[0], 201)
+        self.assertEqual(self.create("two", guest, 20 * MIB)[0], 507)
+        self.assertEqual(self.create("mine", self.phone, 40 * MIB)[0], 201)
 
     def test_legacy_database_migration(self):
         job = "1" * 32

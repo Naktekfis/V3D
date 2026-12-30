@@ -69,10 +69,13 @@ if [[ $capture_type == video && $input == "$out/"* ]]; then
     esac
 fi
 
-case "$preset" in
-    preview) memory=2500m; cpus=4 ;;
-    detail) memory=6500m; cpus=8 ;;
-esac
+# The Jetson shares 4 GB with another service.
+memory=1800m
+cpus=$(nproc)
+(( cpus <= 4 )) || cpus=4
+# Docker before 20.10.10 may block clone3, so no thread starts: name a profile that allows it.
+seccomp=()
+[[ -z ${ABADI3D_SECCOMP:-} ]] || seccomp=(--security-opt "seccomp=$ABADI3D_SECCOMP")
 uid=$(id -u)
 gid=$(id -g)
 stage=$(mktemp -d "$out/.abadi3d-container.XXXXXXXX") || internal_error
@@ -85,12 +88,12 @@ fi
 
 status=0
 docker run --rm --init --network none --read-only --cap-drop ALL \
-    --security-opt no-new-privileges --pids-limit 96 --ulimit core=0 \
+    --security-opt no-new-privileges ${seccomp[@]+"${seccomp[@]}"} --pids-limit 96 --ulimit core=0 \
     --cpus "$cpus" --memory "$memory" --memory-swap "$memory" --user "$uid:$gid" \
     --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
     --mount "type=bind,src=$input,dst=$capture_path,readonly" \
     --mount "type=bind,src=$stage,dst=/out" \
-    "${ABADI3D_PIPELINE_IMAGE:-abadi3d-pipeline:2.4.0}" \
+    "${ABADI3D_PIPELINE_IMAGE:-abadi3d-pipeline:latest}" \
     --type "$capture_type" --input "$capture_path" --out /out --preset "$preset" || status=$?
 
 if [[ $status == 0 && -s $stage/model.glb && -s $stage/metrics.json ]]; then

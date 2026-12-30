@@ -1,10 +1,8 @@
-"""CPU-only capture reconstruction, invoked inside the pipeline container."""
+"""CPU-only video to 3D by silhouette carving, invoked inside the pipeline container."""
 
 import argparse
 import json
 import os
-import re
-import subprocess
 import sys
 import tempfile
 import threading
@@ -19,41 +17,40 @@ for variable in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import cv2
+import numpy as np
 
-from export import EMPTY_TEXTURE_COLOR, export_model
-from frames import BAD_PHOTOS, BAD_VIDEO, MIN_VIEWS, NEED_VIEWS, CaptureError, select_frames
-from geometry import NO_OBJECT, estimate_orbit, isolate, read_mesh, read_poses, write_mesh
+from capture import describe, pick_views
+from export import export_model
+from frames import BAD_PHOTOS, BAD_VIDEO, CaptureError, select_frames
+from geometry import build_mesh, carve, estimate_orbit, silhouette_scores, support_plane
+from masks import Segmenter, locate, segment_views
+from mat import UP, mat_poses
+from poses import solve_poses
+from texture import bake
+
+FEW_POSES = "Hanya {} dari {} bingkai yang posisinya terbaca, jadi bentuk bisa kurang tepat."
+ARC_WARNING = "Kamera hanya mengelilingi benda sekitar {:.0f} derajat. Sisi yang tidak terekam hanya perkiraan."
+FEW_MASKS = "{} dari {} bingkai diabaikan karena garis tepi bendanya tidak cocok dengan yang lain."
 
 
 @dataclass
 class Settings:
     frames: int
+    views: int
     edge: int
     features: int
-    depth: int
-    neighbors: int
-    threads: int
+    resolution: int
     triangles: int
     atlas: int
     glb_limit: int
-    memory_mb: int
+    threads: int
 
 
-def resources():
-    available = 4096
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        if line.startswith("MemAvailable:"):
-            available = int(line.split()[1]) // 1024
-            break
-    for filename in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
-        try:
-            available = min(available, int(Path(filename).read_text()) // (1 << 20))
-        except (ValueError, OSError):
-            pass
-    cores = len(os.sched_getaffinity(0))
+def cores():
+    count = len(os.sched_getaffinity(0))
     try:
         quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
-        cores = min(cores, max(1, int(quota) // int(period)))
+        count = min(count, max(1, int(quota) // int(period)))
     except (ValueError, OSError):
         for directory in ("cpu", "cpu,cpuacct"):
             root = Path("/sys/fs/cgroup") / directory
@@ -63,28 +60,19 @@ def resources():
             except (ValueError, OSError):
                 continue
             if quota > 0 and period > 0:
-                cores = min(cores, max(1, quota // period))
+                count = min(count, max(1, quota // period))
             break
-    return available, cores
+    return count
 
 
-def configure(preset, compromises):
-    memory, cores = resources()
+def configure(preset):
+    threads = min(4, cores())
     if preset == "preview":
-        options = Settings(36, 1080, 3800, 608, 4, min(4, cores), 24_000, 1536, 4 << 20, memory)
+        options = Settings(90, 36, 1080, 4000, 160, 3000, 1024, 4 << 20, threads)
     else:
-        options = Settings(68, 1920, 7200, 1024, 5, min(8, cores), 65_000, 4096, 10 << 20, memory)
-    if memory < (2100 if preset == "preview" else 4800):
-        options.frames = min(options.frames, 30 if memory < 2100 else 48)
-        options.edge = min(options.edge, 960 if memory < 2100 else 1440)
-        options.features = min(options.features, 3000 if memory < 2100 else 4800)
-        options.depth = min(options.depth, 480 if memory < 2100 else 768)
-        options.neighbors = min(options.neighbors, 3 if memory < 2100 else 4)
-        options.threads = min(options.threads, 2 if memory < 2100 else 4)
-        options.atlas = min(options.atlas, 1024 if memory < 2100 else 2048)
-        compromises.append(f"Pengaturan rekonstruksi dikurangi karena RAM tersedia {memory} MiB.")
-    os.environ["OMP_NUM_THREADS"] = str(options.threads)
-    cv2.setNumThreads(options.threads)
+        options = Settings(130, 64, 1440, 6000, 256, 12_000, 2048, 10 << 20, threads)
+    os.environ["OMP_NUM_THREADS"] = str(threads)
+    cv2.setNumThreads(threads)
     return options
 
 
@@ -146,147 +134,66 @@ class Metrics:
             self.stage_disk[name] = sum(p.stat().st_size for p in self.work.rglob("*") if p.is_file())
 
 
-def command(work, args, no_object_messages=(), pose_failure=False, check_logged_errors=False):
-    log = work / "command.log"
-    with log.open("wb") as stream:
-        result = subprocess.run([str(a) for a in args], cwd=work, stdout=stream,
-                                stderr=subprocess.STDOUT, timeout=10_800)
-    logged_error = ""
-    if check_logged_errors:
-        with log.open(encoding="utf-8", errors="replace") as stream:
-            logged_error = next((line.strip() for line in stream if re.search(r"\berror:\s+", line, re.I)), "")
-    if result.returncode == 0 and not logged_error:
-        return
-    with log.open("rb") as stream:
-        stream.seek(max(0, log.stat().st_size - 8192))
-        tail = stream.read().decode("utf-8", errors="replace")
-    if result.returncode >= 0:
-        if pose_failure and "failed to create sparse model" in tail.lower():
-            raise CaptureError("no_poses", NEED_VIEWS)
-        if any(message in (logged_error + tail).lower() for message in no_object_messages):
-            raise CaptureError("no_object", NO_OBJECT)
-    print(tail, file=sys.stderr)
-    if logged_error:
-        raise RuntimeError(f"{args[0]} reported {logged_error}")
-    raise RuntimeError(f"{args[0]} exited with status {result.returncode}")
-
-
-def solve_poses(work, kind, count, settings):
-    command(work, [
-        "colmap", "feature_extractor", "--database_path", "features.sqlite",
-        "--image_path", "images", "--ImageReader.single_camera", int(kind == "video"),
-        "--ImageReader.camera_model", "SIMPLE_RADIAL", "--SiftExtraction.use_gpu", 0,
-        "--SiftExtraction.num_threads", settings.threads,
-        "--SiftExtraction.max_image_size", settings.edge,
-        "--SiftExtraction.max_num_features", settings.features,
-    ])
-    command(work, [
-        "colmap", "exhaustive_matcher", "--database_path", "features.sqlite",
-        "--SiftMatching.use_gpu", 0, "--SiftMatching.num_threads", settings.threads,
-        "--ExhaustiveMatching.block_size", 15,
-    ])
-    sparse = work / "sparse"
-    sparse.mkdir()
-    command(work, [
-        "colmap", "mapper", "--database_path", "features.sqlite", "--image_path", "images",
-        "--output_path", "sparse", "--Mapper.num_threads", settings.threads,
-        "--Mapper.min_model_size", MIN_VIEWS,
-    ], pose_failure=True)
-    candidates = [(read_poses(p.parent), p.parent) for p in sparse.glob("*/images.bin")]
-    if not candidates:
-        raise CaptureError("no_poses", NEED_VIEWS)
-    poses, model = max(candidates, key=lambda item: (len(item[0].names), item[0].points))
-    if len(poses.names) < max(MIN_VIEWS, 0.45 * count) or poses.points < 100 or not 0 <= poses.error <= 3:
-        raise CaptureError("no_poses", "Rekam ulang benda bertekstur dari sudut yang saling bertumpang tindih.")
-    return poses, model
-
-
-def undistort_images(work, model, settings):
-    """Write the registered images and their rectified COLMAP camera model."""
-    dense = work / "dense"
-    dense.mkdir()
-    command(work, [
-        "colmap", "image_undistorter", "--image_path", "images", "--input_path", model,
-        "--output_path", "dense", "--output_type", "COLMAP", "--max_image_size", settings.edge,
-    ])
-    return dense
-
-
-def mvs_command(work, tool, settings, *args, no_object_messages=()):
-    command(work, [tool, "--max-threads", settings.threads, *args], no_object_messages, check_logged_errors=True)
-
-
-def densify(work, settings):
-    mvs_command(work, "InterfaceCOLMAP", settings, "-i", "dense/", "-o", "scene.mvs",
-                "--image-folder", "images/")
-    mvs_command(
-        work, "DensifyPointCloud", settings, "-i", "scene.mvs", "-o", "dense.mvs",
-        "--resolution-level", 0, "--min-resolution", 240, "--max-resolution", settings.depth,
-        "--number-views", settings.neighbors, "--number-views-fuse", 2,
-        "--iters", 3, "--geometric-iters", 1, "--remove-dmaps", 1,
-        no_object_messages=("empty point-cloud", "no points to be reconstructed",
-                            "no depth-maps", "point cloud is empty"),
-    )
-
-
-def reconstruct(work, settings, orbit, warnings):
-    mvs_command(
-        work, "ReconstructMesh", settings, "-i", "dense.mvs", "-o", "surface.mvs",
-        "--remove-spurious", 12, "--close-holes", 12, "--smooth", 1, "--crop-to-roi", 0,
-        no_object_messages=("empty point-cloud", "mesh reconstruction failed", "point cloud is empty"),
-    )
-    vertices, faces = read_mesh(work / "surface.ply")
-    vertices, faces, up, isolated = isolate(vertices, faces, orbit, warnings)
-    write_mesh(work / "object.ply", vertices, faces)
-    return len(faces), up, isolated
-
-
-def texture(work, settings, triangle_count, compromises):
-    ratio = min(1, (settings.triangles - 100) / triangle_count)
-    if ratio < 1:
-        compromises.append(f"Mesh {triangle_count} segitiga disederhanakan hingga batas {settings.triangles}.")
-    source_atlas = 1 << (settings.atlas - 1).bit_length()
-    mvs_command(
-        work, "TextureMesh", settings, "-i", "dense.mvs", "-m", "object.ply",
-        "-o", "textured.mvs", "--export-type", "obj", "--close-holes", 0,
-        "--decimate", f"{ratio:.6f}", "--max-texture-size", source_atlas, "--empty-color", EMPTY_TEXTURE_COLOR,
-        "--global-seam-leveling", 0, "--local-seam-leveling", 0,
-        no_object_messages=("empty mesh", "no texture patches", "no valid images left"),
-    )
+def size_mm(vertices):
+    """Length and width of the tightest box around the footprint, then the height."""
+    sides = cv2.minAreaRect(vertices[:, :2].astype(np.float32))[1]
+    return [round(float(v), 1) for v in (max(sides), min(sides), np.ptp(vertices[:, 2]))]
 
 
 def reconstruct_capture(kind, source, preset, work):
     warnings, compromises = [], []
-    settings = configure(preset, compromises)
+    settings = configure(preset)
     metrics = Metrics(work)
     with metrics.stage("frames"):
         count = select_frames(kind, source, work, settings, compromises)
     with metrics.stage("poses"):
-        compromises.append(f"Ekstraksi fitur dibatasi hingga {settings.features} titik per bingkai.")
-        poses, model = solve_poses(work, kind, count, settings)
-        orbit = estimate_orbit(poses)
-        if len(poses.names) < count:
-            warnings.append(f"Posisi kamera berhasil dihitung untuk {len(poses.names)} dari {count} bingkai.")
-    with metrics.stage("dense"):
-        undistort_images(work, model, settings)
-        compromises.append(f"Peta kedalaman dibatasi {settings.depth} piksel dan {settings.neighbors} pandangan tetangga.")
-        densify(work, settings)
+        # A printed mat gives poses, scale and the ground at once; without one, match features.
+        everything, images, mat = mat_poses(work, count) or (*solve_poses(work, kind, count, settings), None)
+        registered = len(everything.names)
+        centre, up = estimate_orbit(everything)
+        if registered < 0.8 * count:
+            warnings.append(FEW_POSES.format(registered, count))
+    with metrics.stage("masks"):
+        segment = Segmenter(settings.threads)
+        centre, radius, rough = locate(everything, images, segment, centre)
+        views = everything.subset(pick_views(everything, images, centre, radius, settings.views))
+        masks = segment_views(views, images, segment, rough)
+        del segment
+        if len(views.names) < registered:
+            compromises.append(f"Bentuk dan tekstur memakai {len(views.names)} bingkai terbaik dari berbagai sudut.")
     with metrics.stage("mesh"):
-        initial_faces, up, isolated = reconstruct(work, settings, orbit, warnings)
+        plane = (UP, 0.0) if mat else support_plane(views.points, centre, up, radius)
+        # Poses from a mat are exact enough to believe a silhouette that few views share.
+        vertices, faces, frame, used, step = carve(
+            views, masks, centre, up, radius, plane, settings.resolution, 0.05 if mat else 0.07, warnings)
+        if len(used) < len(masks):
+            warnings.append(FEW_MASKS.format(len(masks) - len(used), len(masks)))
+        vertices, faces = build_mesh(vertices, faces, step, settings.triangles)
+        # Prints half hidden by the object stay in some masks and would pass for lost thin parts.
+        scores = silhouette_scores(views.subset(used), [masks[i] for i in used], frame, vertices, faces,
+                                   [] if mat else warnings)
+        iou = float(np.median(scores))
     with metrics.stage("texture"):
-        texture(work, settings, initial_faces, compromises)
+        atlas, uv, textured = bake(views, images, masks, used, frame, vertices, faces, settings.atlas)
+        compromises.append(f"Model disederhanakan menjadi {len(faces)} segitiga dengan tekstur {settings.atlas} piksel.")
     with metrics.stage("export"):
-        triangles, atlas, vertices, uncovered = export_model(
-            work / "model.glb", work / "textured.obj", up, settings, compromises, warnings,
-        )
+        triangles, points = export_model(work / "model.glb", vertices, faces, uv, atlas, settings, compromises)
+        sizes = [cv2.imread(str(images / name)).shape[1::-1] for name in everything.names]
+        capture = describe(everything, sizes, frame, vertices, iou, kind, registered / count)
+        if capture["arc_deg"] < 300:
+            warnings.append(ARC_WARNING.format(capture["arc_deg"]))
     return {
-        "frames_used": count, "frames_registered": len(poses.names),
-        "reproj_error_px": round(poses.error, 3), "triangles": triangles, "vertices": vertices,
-        "glb_bytes": (work / "model.glb").stat().st_size, "atlas_px": atlas,
-        "untextured_surface_fraction": round(uncovered, 4), "object_isolated": isolated,
+        "frames_used": count, "frames_registered": registered, "views_used": len(used),
+        "reproj_error_px": round(everything.error, 3), "triangles": triangles, "vertices": points,
+        "glb_bytes": (work / "model.glb").stat().st_size, "atlas_px": [settings.atlas] * 2,
+        "arc_deg": capture["arc_deg"], "silhouette_iou": round(iou, 4),
+        "silhouette_iou_min": round(float(min(scores)), 4), "textured_fraction": round(textured, 4),
+        "capture": capture,
         "seconds": metrics.seconds, "peak_rss_mb": round(metrics.peak / (1 << 20), 1),
         "stage_peak_rss_mb": metrics.stage_rss, "stage_work_bytes": metrics.stage_disk,
-        "scale": "unknown", "warnings": warnings, "compromises": compromises,
+        "poses": {"method": "mat" if mat else "features", "mat": mat},
+        "scale": "millimetres" if mat else "unknown", "size_mm": size_mm(vertices) if mat else None,
+        "warnings": warnings, "compromises": compromises,
     }
 
 

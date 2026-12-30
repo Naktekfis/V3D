@@ -1,38 +1,67 @@
-"""Read COLMAP camera poses and isolate an object in the reconstructed mesh."""
+"""COLMAP cameras, support plane and silhouette carving."""
 
 import math
 import struct
 from dataclasses import dataclass
 
+import cv2
+import fast_simplification
 import numpy as np
+from scipy import ndimage as nd
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
-from scipy.spatial import cKDTree
+from skimage.measure import marching_cubes
 
-from frames import CaptureError, NEED_VIEWS
+from frames import NEED_VIEWS, CaptureError
+
+NO_OBJECT = "Rekam ulang satu benda di tengah layar, dengan latar kontras dan cahaya merata."
+TILT_WARNING = "Bidang alas tidak ditemukan, jadi arah tegak model diperkirakan dari gerak kamera."
+THIN_WARNING = "Sebagian bentuk tipis atau tembus pandang tidak terbentuk utuh."
 
 
 @dataclass
-class Poses:
+class Views:
     names: list
-    eyes: np.ndarray
     rotations: np.ndarray
-    points: int
+    eyes: np.ndarray
+    matrices: np.ndarray
+    points: np.ndarray
     error: float
 
+    def subset(self, index):
+        return Views([self.names[i] for i in index], self.rotations[index], self.eyes[index],
+                     self.matrices[index], self.points, self.error)
 
-def read_poses(model):
+    def project(self, i, xyz):
+        """Pixel coordinates (centre of the first pixel at 0, 0) and depth."""
+        p = xyz @ self.matrices[i, :, :3].T.astype(np.float32) + self.matrices[i, :, 3].astype(np.float32)
+        return p[:, :2] / p[:, 2:] - 0.5, p[:, 2]
+
+    def focal(self, i):
+        return np.linalg.norm(np.cross(self.matrices[i, 0, :3], self.matrices[i, 2, :3]))
+
+
+def read_views(model):
     def unpack(f, spec):
-        return spec.unpack(f.read(spec.size))
+        return struct.unpack("<" + spec, f.read(struct.calcsize("<" + spec)))
 
-    names, eyes, rotations = [], [], []
-    uint64 = struct.Struct("<Q")
-    image = struct.Struct("<i7di")
-    point = struct.Struct("<Q3d3BdQ")
+    cameras = {}
+    with (model / "cameras.bin").open("rb") as f:
+        for _ in range(unpack(f, "Q")[0]):
+            key, kind, _, _ = unpack(f, "iiQQ")
+            # SIMPLE_RADIAL before undistortion, PINHOLE after it.
+            if kind == 1:
+                fx, fy, cx, cy = unpack(f, "4d")
+            elif kind == 2:
+                fx, cx, cy, _ = unpack(f, "4d")
+                fy = fx
+            else:
+                raise ValueError("Unexpected COLMAP camera model")
+            cameras[key] = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]])
+    images = []
     with (model / "images.bin").open("rb") as f:
-        count, = unpack(f, uint64)
-        for _ in range(count):
-            _, w, x, y, z, tx, ty, tz, _ = unpack(f, image)
+        for _ in range(unpack(f, "Q")[0]):
+            _, w, x, y, z, tx, ty, tz, camera = unpack(f, "i7di")
             rotation = np.array([
                 [1-2*(y*y+z*z), 2*(x*y-w*z), 2*(x*z+w*y)],
                 [2*(x*y+w*z), 1-2*(x*x+z*z), 2*(y*z-w*x)],
@@ -43,256 +72,288 @@ def read_poses(model):
                 if not char or len(name) >= 512:
                     raise ValueError("Invalid COLMAP image name")
                 name.extend(char)
-            names.append(name.decode())
-            eyes.append(-rotation.T @ (tx, ty, tz))
-            rotations.append(rotation)
-            observations, = unpack(f, uint64)
-            f.seek(24 * observations, 1)
-    errors = 0.0
+            f.seek(24 * unpack(f, "Q")[0], 1)
+            shift = np.array([tx, ty, tz])
+            images.append((name.decode(), rotation, -rotation.T @ shift,
+                           cameras[camera] @ np.column_stack([rotation, shift])))
+    points, errors = [], []
     with (model / "points3D.bin").open("rb") as f:
-        points, = unpack(f, uint64)
-        for _ in range(points):
-            *_, error, tracks = unpack(f, point)
-            errors += error
+        for _ in range(unpack(f, "Q")[0]):
+            _, x, y, z, _, _, _, error, tracks = unpack(f, "Q3d3BdQ")
             f.seek(8 * tracks, 1)
-    return Poses(names, np.array(eyes), np.array(rotations), points, errors / max(1, points))
+            points.append((x, y, z))
+            errors.append(error)
+    images.sort(key=lambda item: item[0])
+    names, rotations, eyes, matrices = zip(*images)
+    return Views(list(names), np.array(rotations), np.array(eyes), np.array(matrices),
+                 np.array(points).reshape(-1, 3), float(np.mean(errors)) if errors else 0.0)
 
 
-@dataclass
-class Orbit:
-    centre: np.ndarray
-    up: np.ndarray
-    scale: float
-    reliable: bool
+def nearest_point(origins, directions):
+    """Robust least-squares intersection of rays."""
+    projectors = np.eye(3) - directions[:, :, None] * directions[:, None, :]
+    weights = np.ones(len(origins))
+    for _ in range(8):
+        centre = np.linalg.lstsq(np.einsum("n,nij->ij", weights, projectors),
+                                 np.einsum("n,nij,nj->i", weights, projectors, origins), rcond=None)[0]
+        miss = np.linalg.norm(np.einsum("nij,nj->ni", projectors, centre - origins), axis=1)
+        weights = np.minimum(1, max(1e-9, 1.5 * np.median(miss)) / (miss + 1e-9))
+    return centre
 
 
-def estimate_orbit(poses):
-    eyes = poses.eyes
-    axes = poses.rotations[:, 2]
-    rights = poses.rotations[:, 0]
-    image_up = -poses.rotations[:, 1].mean(axis=0)
-    if np.linalg.norm(image_up) < 1e-6:
-        image_up = -poses.rotations[0, 1]
+def estimate_orbit(views):
+    """Point the cameras circle, and the up axis implied by a level horizon."""
+    rights = views.rotations[:, 0]
+    image_up = -views.rotations[:, 1].mean(axis=0)
     image_up /= np.linalg.norm(image_up)
-    # The camera right vectors give a better gravity prior than the tilted
-    # image up vectors when there is enough azimuth range.
+    # Camera right vectors stay level while the phone looks down at the object.
     covariance = rights.T @ rights / len(rights) - 0.035 * np.outer(image_up, image_up)
     up = np.linalg.eigh(covariance)[1][:, 0]
-    if up @ image_up < 0:
-        up = -up
-
-    projectors = np.eye(3) - axes[:, :, None] * axes[:, None, :]
-    weights = np.ones(len(axes))
-    for _ in range(5):
-        centre = np.linalg.lstsq(np.sum(projectors * weights[:, None, None], axis=0),
-                                np.einsum("n,nij,nj->i", weights, projectors, eyes),
-                                rcond=None)[0]
-        deviations = np.linalg.norm(np.einsum("nij,nj->ni", projectors, centre - eyes), axis=1)
-        weights = np.minimum(1, max(1e-9, 1.5 * np.median(deviations)) / (deviations + 1e-9))
-    distances = np.linalg.norm(centre - eyes, axis=1)
-    scale = float(np.median(distances))
-    baseline = np.quantile(np.linalg.norm(eyes - np.median(eyes, axis=0), axis=1), 0.8)
+    up = up if up @ image_up > 0 else -up
+    centre = nearest_point(views.eyes, views.rotations[:, 2])
+    scale = np.median(np.linalg.norm(centre - views.eyes, axis=1))
+    baseline = np.quantile(np.linalg.norm(views.eyes - np.median(views.eyes, axis=0), axis=1), 0.8)
     if not math.isfinite(scale) or scale < 1e-9 or baseline < 0.065 * scale:
         raise CaptureError("too_few_views", NEED_VIEWS)
-    forward = np.einsum("ij,ij->i", axes, centre - eyes)
-    reliable = (np.mean(forward > 0.10 * scale) >= 0.8
-                and np.quantile(deviations, 0.75) / scale < 0.2)
-    return Orbit(centre, up, scale, bool(reliable))
+    return centre, up
 
 
-PLY_TYPES = {
-    "char": "i1", "uchar": "u1", "short": "<i2", "ushort": "<u2",
-    "int": "<i4", "uint": "<u4", "float": "<f4", "double": "<f8",
-    "int8": "i1", "uint8": "u1", "int16": "<i2", "uint16": "<u2",
-    "int32": "<i4", "uint32": "<u4", "float32": "<f4", "float64": "<f8",
-}
+def arc_degrees(views, centre, up):
+    axes = level_axes(up, views.eyes[0] - centre)
+    side = (views.eyes - centre) @ axes[:, :2]
+    angles = np.sort(np.degrees(np.arctan2(side[:, 1], side[:, 0])))
+    return float(360 - np.max(np.diff(angles, append=angles[0] + 360)))
 
 
-def read_mesh(path):
-    with path.open("rb") as f:
-        if f.readline().strip() != b"ply" or f.readline().strip() != b"format binary_little_endian 1.0":
-            raise ValueError("Expected an OpenMVS binary PLY mesh")
-        elements = {}
-        for _ in range(64):
-            fields = f.readline().decode("ascii").split()
-            if fields[0] == "end_header":
-                break
-            if fields[0] == "element":
-                _, name, count = fields
-                elements[name] = (int(count), [])
-            if fields[0] == "property":
-                elements[name][1].append(fields[1:])
-        else:
-            raise ValueError("Unexpected PLY header")
-        nv, vertex_props = elements["vertex"]
-        nf, face_props = elements["face"]
-        vertex_dtype = np.dtype([(name, PLY_TYPES[dtype]) for dtype, name in vertex_props])
-        _, count_t, index_t, _ = face_props[0]
-        if len(face_props) != 1 or nv > 5_000_000 or nf > 10_000_000:
-            raise ValueError("Unexpected OpenMVS mesh properties")
-        vertex_data = np.fromfile(f, vertex_dtype, nv)
-        face_dtype = np.dtype([("n", PLY_TYPES[count_t]), ("indices", PLY_TYPES[index_t], (3,))])
-        face_data = np.fromfile(f, face_dtype, nf)
-        if len(vertex_data) != nv or len(face_data) != nf or np.any(face_data["n"] != 3):
-            raise ValueError("Invalid OpenMVS mesh")
-        vertices = np.column_stack([vertex_data[k] for k in "xyz"]).astype(np.float32)
-        faces = np.ascontiguousarray(face_data["indices"], dtype=np.int32)
-        if not np.isfinite(vertices).all() or (nf and (faces.min() < 0 or faces.max() >= nv)):
-            raise ValueError("Invalid OpenMVS vertex data")
-    return vertices, faces
+def level_axes(up, towards_viewer):
+    """Columns x, y, z with z up and the first camera on the -y side."""
+    x = np.cross(up, towards_viewer)
+    x /= np.linalg.norm(x)
+    return np.column_stack([x, np.cross(up, x), up])
 
 
-def write_mesh(path, vertices, faces):
-    header = (
-        f"ply\nformat binary_little_endian 1.0\nelement vertex {len(vertices)}\n"
-        "property float x\nproperty float y\nproperty float z\n"
-        f"element face {len(faces)}\nproperty list uchar uint vertex_indices\nend_header\n"
-    )
-    face_data = np.empty(len(faces), dtype=[("n", "u1"), ("indices", "<u4", (3,))])
-    face_data["n"] = 3
-    face_data["indices"] = faces
-    with path.open("wb") as f:
-        f.write(header.encode("ascii"))
-        np.asarray(vertices, dtype="<f4").tofile(f)
-        face_data.tofile(f)
-
-
-def subset(vertices, faces):
-    indices, mapping = np.unique(faces, return_inverse=True)
-    return vertices[indices], mapping.reshape(-1, 3).astype(np.int32)
-
-
-def components(vertices, faces):
-    start, end = faces.ravel(), faces[:, [1, 2, 0]].ravel()
-    graph = coo_matrix((np.ones(len(start), dtype=np.bool_), (start, end)),
-                       shape=(len(vertices), len(vertices))).tocsr()
-    count, labels = connected_components(graph, directed=False)
-    return count, labels[faces[:, 0]]
-
-
-def support_plane(points, faces, up):
+def support_plane(points, centre, up, radius):
+    """RANSAC plane below the object, as (normal, offset), or None."""
+    q = (points - centre) / radius
+    height = q @ up
+    near = (height < 0) & (height > -3) & (np.linalg.norm(q - height[:, None] * up, axis=1) < 4)
+    q = q[near]
+    if len(q) < 60:
+        return None
     rng = np.random.default_rng(184)
-    near = (np.linalg.norm(points, axis=1) < 0.85) & (points @ up < 0.08)
-    triangles = points[faces[near[faces].all(axis=1)]]
-    normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
-    area = np.linalg.norm(normals, axis=1)
-    flat = (area > 1e-12) & (np.abs(normals @ up) > 0.72 * area)
-    if flat.sum() < 60:
-        return None
-    # Sample the surface by area because OpenMVS can tessellate a smooth table
-    # with far fewer vertices than the object it supports.
-    weights = area[flat]
-    sample = triangles[flat][rng.choice(len(weights), 9500, p=weights / weights.sum())]
-    uv = rng.random((len(sample), 2))
-    reflected = uv.sum(axis=1) > 1
-    uv[reflected] = 1 - uv[reflected]
-    candidates = sample[:, 0] + np.einsum("ni,nij->nj", uv, sample[:, 1:] - sample[:, :1])
-    tolerance = 0.010
-    best_count = 0
-    best = None
-    for _ in range(250):
-        a, b, c = candidates[rng.integers(len(candidates), size=3)]
+    best, count = None, 0
+    for _ in range(1500):
+        a, b, c = q[rng.choice(len(q), 3, replace=False)]
         normal = np.cross(b - a, c - a)
-        magnitude = np.linalg.norm(normal)
-        if magnitude < 1e-5:
+        length = np.linalg.norm(normal)
+        if length < 0.05 or abs(normal @ up) < 0.9 * length:
             continue
-        normal /= magnitude
-        if normal @ up < 0:
-            normal = -normal
-        offset = a @ normal
-        if normal @ up < 0.72 or not -0.55 < offset < -0.015:
-            continue
-        inliers = np.abs(candidates @ normal - offset) < tolerance
-        count = int(inliers.sum())
-        if count > best_count:
-            best_count, best = count, inliers
-    if best_count < max(220, 0.22 * len(candidates)):
+        normal /= length
+        inliers = np.abs((q - a) @ normal) < 0.03
+        if inliers.sum() > count:
+            best, count = inliers, inliers.sum()
+    if count < max(60, 0.15 * len(q)):
         return None
-    plane = candidates[best]
-    origin = plane.mean(axis=0)
-    _, _, axes = np.linalg.svd(plane - origin, full_matrices=False)
-    normal = axes[-1]
-    if normal @ up < 0:
-        normal = -normal
-    offset = origin @ normal
-    lateral = plane @ axes[:2].T
-    lo, hi = np.quantile(lateral, [0.10, 0.90], axis=0)
-    # Avoid choosing the object's own planar side or a distant table patch.
-    if np.min(hi - lo) < 0.22 or np.any(lo > 0.04) or np.any(hi < -0.04):
+    for _ in range(3):
+        origin = q[best].mean(axis=0)
+        axes = np.linalg.svd(q[best] - origin, full_matrices=False)[2]
+        best = np.abs((q - origin) @ axes[2]) < 0.02
+    normal = axes[2] if axes[2] @ up > 0 else -axes[2]
+    # A narrow strip of points cannot fix the tilt.
+    low, high = np.quantile((q[best] - origin) @ axes[:2].T, [0.05, 0.95], axis=0)
+    if normal @ up < 0.9 or np.min(high - low) < 0.5:
         return None
-    return normal, float(offset)
+    return normal, float((centre + radius * origin) @ normal)
 
 
-ISOLATION_WARNING = (
-    "Sebagian area sekitar dipertahankan karena benda sulit dipisahkan dari alas."
-)
-NO_OBJECT = "Rekam ulang benda buram bertekstur dari lebih banyak sudut dengan cahaya merata."
+def outside_votes(views, i, mask, points):
+    """0 inside the silhouette to 1 outside, and whether the view sees the point."""
+    size = mask.shape[1], mask.shape[0]
+    pixel, depth = views.project(i, points)
+    # Outside the photo is unknown, and so is a band along an edge that cuts the object.
+    band = 0.02 * max(size)
+    left, right = (band * bool(np.any(line > 127)) for line in (mask[:, 0], mask[:, -1]))
+    top, bottom = (band * bool(np.any(line > 127)) for line in (mask[0], mask[-1]))
+    seen = ((pixel > (left, top)) & (pixel < (size[0] - 1 - right, size[1] - 1 - bottom))).all(axis=1) & (depth > 0)
+    maps = np.pad(pixel, ((0, -len(pixel) % 1024), (0, 0))).reshape(-1, 1024, 2).astype(np.float32)
+    inside = cv2.remap(mask, maps, None, cv2.INTER_LINEAR).ravel()[:len(pixel)]
+    return np.where(seen, np.clip((127.5 - inside) / 116, 0, 1), 0).astype(np.float32), seen
 
 
-def isolate(vertices, faces, orbit, warnings):
-    if len(faces) < 100:
+def grid_points(axes, origin, low, shape, step):
+    grid = np.stack(np.meshgrid(*(l + step * np.arange(n) for l, n in zip(low, shape)), indexing="ij"), -1)
+    return (grid.reshape(-1, 3) @ axes.T + origin).astype(np.float32)
+
+
+def main_piece(solid):
+    labels, count = nd.label(solid)
+    if not count:
         raise CaptureError("no_object", NO_OBJECT)
-    # Bound the reconstruction by the camera range. Keep this version intact
-    # for use when the geometric evidence for a tighter crop is weak.
-    points = (vertices - orbit.centre) / orbit.scale
-    bound = 0.9
-    if not orbit.reliable:
-        # In a partial or poorly centred scan, avoid bounding a spurious axis
-        # intersection. Use the robust extent of the reconstructed surface.
-        median = np.median(vertices, axis=0)
-        offset = vertices - median
-        bound = float(np.quantile(np.linalg.norm(offset, axis=1), 0.97))
-        keep = np.linalg.norm(offset, axis=1) < bound
+    sizes = np.bincount(labels.ravel())[1:]
+    return labels == 1 + sizes.argmax(), 1 - sizes.max() / sizes.sum()
+
+
+def bottom_level(solid):
+    """Below the real base, a hull seen from above shrinks to a point."""
+    area = solid.sum(axis=(0, 1))
+    used = np.flatnonzero(area)
+    lower = area[used[:max(1, len(used) // 2)]]
+    return used[np.flatnonzero(lower >= 0.6 * np.median(lower))[0]]
+
+
+def carve(views, masks, centre, up, radius, plane, resolution, tolerance, warnings):
+    """Soft-vote visual hull. Returns object-frame mesh, its frame and the used views."""
+    if plane:
+        up = plane[0]
+    axes = level_axes(up, views.eyes[0] - centre)
+    ground = (plane[1] - centre @ up) if plane else -1.15 * radius
+    reach = 1.15 * radius
+    step = 2 * reach / 63
+    low = np.array([-reach, -reach, ground])
+    shape = (64, 64, max(8, int(np.ceil((reach - ground) / step)) + 1))
+    points = grid_points(axes, centre, low, shape, step)
+    votes, seen = map(np.array, zip(*(outside_votes(views, i, m, points) for i, m in enumerate(masks))))
+    enough = seen.sum(axis=0) >= 0.25 * len(masks)
+    # Drop the worst mask as long as it cuts away much of what the others agree on.
+    used = np.arange(len(masks))
+    while True:
+        average = votes[used].sum(axis=0) / np.maximum(seen[used].sum(axis=0), 1)
+        cores = [core for level in (0.1, 0.15, 0.25) if (core := enough & (average < level)).sum() >= 50]
+        if not cores or len(used) < max(8, 0.5 * len(masks)):
+            raise CaptureError("no_object", NO_OBJECT)
+        missing = (votes[used] * cores[0]).sum(axis=1) / np.maximum((seen[used] * cores[0]).sum(axis=1), 1)
+        if missing.max() < 0.2:
+            break
+        used = np.delete(used, missing.argmax())
+    solid = main_piece((enough & (average < 0.25)).reshape(shape))[0]
+    base = bottom_level(solid)
+    if not plane:
+        warnings.append(TILT_WARNING)
+    if not plane or base * step > 0.4 * radius:
+        low[2] += base * step
+        solid[:, :, :base] = False
+    del votes, seen, points
+
+    # Fine grid only around the coarse shape, with its first layer on the base.
+    filled = np.argwhere(solid)
+    first, last = filled.min(axis=0) - 2, filled.max(axis=0) + 2
+    first[2] = base if low[2] > ground else 0
+    corner = np.array([low[0] + first[0] * step, low[1] + first[1] * step, low[2]])
+    extent = (last - first) * step
+    step = float(extent.max() / resolution)
+    shape = tuple(np.ceil(extent / step).astype(int) + 1)
+    field = np.empty(shape, np.float32)
+    # Work through slabs so memory does not grow with the number of voxels.
+    for start in range(0, shape[0], 16):
+        slab = (min(16, shape[0] - start), *shape[1:])
+        points = grid_points(axes, centre, corner + (start * step, 0, 0), slab, step)
+        total, visible = np.zeros(len(points), np.float32), np.zeros(len(points), np.int16)
+        for i in used:
+            outside, inside_frame = outside_votes(views, i, masks[i], points)
+            total += outside
+            visible += inside_frame
+        total /= np.maximum(visible, 1)
+        total[visible < 0.25 * len(used)] = 1
+        field[start:start + slab[0]] = total.reshape(slab)
+    # Some masks lose a dark or clear edge on the ground, which leaves a notch between the points
+    # that stand. Fill it from just above unless many views see through it.
+    foot = round(0.1 * shape[2])
+    for layer in range(foot):
+        level = field[:, :, layer]
+        standing = np.argwhere(level < tolerance)[:, ::-1].astype(np.int32)
+        if len(standing):
+            between = cv2.fillConvexPoly(np.zeros(shape[:2], np.uint8), cv2.convexHull(standing), 1) > 0
+            notch = between & (level < 0.2)
+            level[notch] = np.minimum(level, field[:, :, foot])[notch]
+    field = nd.gaussian_filter(field, 0.7, mode="nearest")
+    solid, dropped = main_piece(field < tolerance)
+    if dropped > 0.01:
+        warnings.append(THIN_WARNING)
+    field[~nd.binary_dilation(solid, iterations=2)] = 1
+    field[nd.binary_fill_holes(solid) & ~solid] = 0
+    field = np.pad(field, 1, constant_values=1)
+    vertices, faces, _, _ = marching_cubes(field, tolerance)
+    vertices = (vertices - 1) * step + corner
+    return vertices, faces, (axes, centre), used, step
+
+
+def smooth(vertices, faces, base, rounds):
+    """Taubin smoothing that keeps the volume and a flat base."""
+    n = len(vertices)
+    a, b = faces.ravel(), faces[:, [1, 2, 0]].ravel()
+    links = coo_matrix((np.ones(2 * len(a)), (np.r_[a, b], np.r_[b, a])), shape=(n, n)).tocsr()
+    links.data[:] = 1
+    degree = np.asarray(links.sum(axis=1))
+    flat = vertices[:, 2] <= base + 1e-9
+    vertices = vertices.copy()
+    vertices[flat, 2] = base
+    for _ in range(rounds):
+        for factor in (0.5, -0.53):
+            vertices += factor * (links @ vertices / degree - vertices)
+            vertices[flat, 2] = base
+    vertices[:, 2] = np.maximum(vertices[:, 2], base)
+    return vertices
+
+
+def largest_piece(vertices, faces):
+    """Drop crumbs, bubbles and slivers, also those that touch the object along an edge."""
+    edges = np.sort(faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1)
+    _, edge, uses = np.unique(edges, axis=0, return_inverse=True, return_counts=True)
+    plain = np.flatnonzero(uses[edge.ravel()] == 2)
+    pairs = plain[np.argsort(edge.ravel()[plain], kind="stable")].reshape(-1, 2) // 3
+    graph = coo_matrix((np.ones(len(pairs)), pairs.T), shape=(len(faces),) * 2)
+    labels = connected_components(graph, directed=False)[1]
+    used, corner = np.unique(faces[labels == np.bincount(labels).argmax()], return_inverse=True)
+    return vertices[used], corner.reshape(-1, 3)
+
+
+def closed_pieces(vertices, faces):
+    """Number of connected pieces, or 0 if the surface is not closed."""
+    edges = np.sort(faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1)
+    _, uses = np.unique(edges, axis=0, return_counts=True)
+    if np.any(uses != 2):
+        return 0
+    graph = coo_matrix((np.ones(len(edges)), edges.T), shape=(len(vertices),) * 2)
+    return connected_components(graph, directed=False)[0]
+
+
+def build_mesh(vertices, faces, step, triangles):
+    base = vertices[:, 2].min() + step
+    vertices = smooth(vertices, faces, base, 15)
+    # The simplifier stops at an absolute error, so millimetres would keep too many faces.
+    scale = np.ptp(vertices, axis=0).max()
+    for target in (triangles, 0.9 * triangles, 0.75 * triangles):
+        reduced, small = vertices, faces
+        if len(faces) > target:
+            reduced, small = fast_simplification.simplify(
+                (vertices / scale).astype(np.float32), faces.astype(np.int32), target_count=int(target), agg=3)
+            reduced = np.asarray(reduced, np.float64) * scale
+        reduced, small = largest_piece(reduced, small)
+        reduced[reduced[:, 2] < base + 0.6 * step, 2] = base
+        if len(small) <= triangles and closed_pieces(reduced, small) == 1:
+            break
     else:
-        keep = np.linalg.norm(points, axis=1) < bound
-    fallback = faces[keep[faces].all(axis=1)]
-    if len(fallback) < 100:
-        raise CaptureError("no_object", NO_OBJECT)
-    plane = support_plane(points, fallback, orbit.up) if orbit.reliable else None
-    if plane is not None:
-        up, offset = plane
-        object_faces = isolate_above_plane(points, fallback, up, offset)
-        if object_faces is not None:
-            return *subset(vertices, object_faces), up, True
-    warnings.append(ISOLATION_WARNING)
-    return *subset(vertices, fallback), plane[0] if plane is not None else orbit.up, False
+        raise ValueError("Mesh is not one closed piece")
+    a, b, c = reduced[small].transpose(1, 0, 2)
+    if np.einsum("ij,ij->", a, np.cross(b, c)) < 0:
+        small = small[:, ::-1]
+    return reduced, small
 
 
-def isolate_above_plane(points, faces, up, offset):
-    height = points @ up - offset
-    radius = np.linalg.norm(points - (height + offset)[:, None] * up, axis=1)
-    top = height[faces].max(axis=1)
-    bottom = height[faces].min(axis=1)
-    reach = radius[faces].max(axis=1)
-    eligible = faces[(top > 0.021) & (bottom > -0.013) & (reach < 0.57)]
-    if len(eligible) < 100:
-        return None
-    _, labels = components(points, eligible)
-    counts = np.bincount(labels)
-    near_centre = radius[eligible].mean(axis=1) < 0.18
-    central_counts = np.bincount(labels[near_centre], minlength=len(counts))
-    main = central_counts.argmax()
-    mask = labels == main
-    core = eligible[mask]
-    if (len(core) < 100 or central_counts[main] < 35
-            or np.any(central_counts[~(np.arange(len(counts)) == main)] > 0.36 * central_counts[main])):
-        return None
-    indices = np.unique(core)
-    heights = height[indices]
-    radii = radius[indices]
-    # Require a coherent core meeting the support. Boundary contact at the
-    # search radius may indicate that the crop would slice through the object.
-    if (np.quantile(heights, 0.03) > 0.047 or np.quantile(heights, 0.92) < 0.06
-            or np.max(radii) > 0.55):
-        return None
-    foot = indices[heights < 0.047]
-    if len(foot) < 15:
-        return None
-    # Recover the low skirt adjacent to the detected object before exporting.
-    # Only borrow table-height triangles close to actual object contact.
-    horizontal = points - (height + offset)[:, None] * up
-    low = faces[(top <= 0.029) & (bottom >= -0.013) & (reach <= 0.57)]
-    nearby = cKDTree(horizontal[foot]).query(horizontal[low].reshape(-1, 3))[0].reshape(-1, 3)
-    joined = np.unique(np.concatenate([core, low[nearby.max(axis=1) < 0.024]]), axis=0)
-    _, labels = components(points, joined)
-    return joined[labels == np.bincount(labels).argmax()]
+def silhouette_scores(views, masks, frame, vertices, faces, warnings):
+    axes, origin = frame
+    world = (vertices @ axes.T + origin).astype(np.float32)
+    scores, lost = [], []
+    for i, mask in enumerate(masks):
+        pixel, _ = views.project(i, world)
+        drawn = np.zeros_like(mask)
+        for corners in np.round(pixel[faces] * 16).astype(np.int32):
+            cv2.fillConvexPoly(drawn, corners, 255, shift=4)
+        wanted = mask > 127
+        scores.append(np.sum(wanted & (drawn > 0)) / max(1, np.sum(wanted | (drawn > 0))))
+        margin = max(3, round(0.01 * max(mask.shape))) | 1
+        near = cv2.dilate(drawn, np.ones((margin, margin), np.uint8)) > 0
+        lost.append(np.sum(wanted & ~near) / max(1, wanted.sum()))
+    if np.median(lost) > 0.01 and THIN_WARNING not in warnings:
+        warnings.append(THIN_WARNING)
+    return scores

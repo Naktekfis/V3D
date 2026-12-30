@@ -1,8 +1,9 @@
 **
 !pipeline/
-!pipeline/pipeline.py
-!pipeline/frames.py
-!pipeline/geometry.py
-!pipeline/export.py
-!data/
-!data/OpenMVS_Ubuntu_x64.zip
+!pipeline/*.py
+!pipeline/requirements.txt
+!.cache/
+!.cache/models/
+!.cache/models/isnet-general-use.onnx
+!mat/
+!mat/make_mat.py

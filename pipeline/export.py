@@ -1,110 +1,17 @@
-"""Package OpenMVS textures into one JPEG atlas and verify the resulting GLB."""
+"""Write one textured mesh as GLB and verify it by reading it back."""
 
 import json
-import math
 import struct
 
 import cv2
 import numpy as np
 
-EMPTY_TEXTURE_COLOR = 0xFF00FF
+from texture import vertex_normals
 
 
-def read_obj(path):
-    vertices, uv, faces, textures = [], [], [], {}
-    materials = {}
-    material = None
-    for line in path.read_text().splitlines():
-        fields = line.split(maxsplit=1)
-        if not fields:
-            continue
-        statement, *rest = fields
-        args = rest[0] if rest else ""
-        values = args.split()
-        if statement == "mtllib":
-            mtl = path.with_name(args)
-            for material_line in mtl.read_text().splitlines():
-                fields = material_line.split(maxsplit=1)
-                if len(fields) != 2:
-                    continue
-                key, value = fields
-                if key == "newmtl":
-                    current = value
-                elif key == "map_Kd":
-                    materials[current] = mtl.with_name(value)
-        elif statement == "v":
-            vertices.append([float(v) for v in values[:3]])
-        elif statement == "vt":
-            uv.append([float(v) for v in values[:2]])
-        elif statement == "usemtl":
-            if args not in textures:
-                textures[args] = len(textures)
-            material = textures[args]
-        elif statement == "f":
-            if len(values) != 3 or material is None:
-                raise ValueError("OpenMVS did not export textured triangles")
-            corners = [value.split("/") for value in values]
-            faces.append([[int(v) - 1, int(t) - 1, material] for v, t, *_ in corners])
-
-    if not faces or not materials or not uv or not vertices:
-        raise ValueError("OpenMVS did not export a textured mesh")
-    vertices = np.asarray(vertices, np.float32)
-    uv = np.asarray(uv, np.float32)
-    faces = np.asarray(faces, np.int32)
-    if (not np.isfinite(vertices).all() or not np.isfinite(uv).all()
-            or faces.min() < 0 or faces[:, :, 0].max() >= len(vertices)
-            or faces[:, :, 1].max() >= len(uv)):
-        raise ValueError("Invalid OpenMVS coordinates")
-    # OpenMVS repeats UV records across adjoining faces in the same patch.
-    uv, indices = np.unique(uv, axis=0, return_inverse=True)
-    faces[:, :, 1] = indices[faces[:, :, 1]]
-    return vertices, uv, faces, [materials[name] for name in textures]
-
-
-def make_atlas(paths, edge):
-    columns = math.ceil(math.sqrt(len(paths)))
-    spacing = edge // columns
-    if spacing < 64:
-        raise ValueError("Too many texture sheets")
-    rows = math.ceil(len(paths) / columns)
-    if len(paths) == 1:
-        image = cv2.imread(str(paths[0]))
-        if image is None:
-            raise ValueError("Could not read OpenMVS texture")
-        h, w = image.shape[:2]
-        scale = min(1, edge / max(w, h))
-        image = cv2.resize(image, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
-        return image, np.array([(0, 0, 1, 1)], np.float32), scale < 1
-
-    gutter = 4
-    atlas = np.zeros((rows * spacing, columns * spacing, 3), dtype=np.uint8)
-    transforms = []
-    for i, path in enumerate(paths):
-        image = cv2.imread(str(path))
-        if image is None:
-            raise ValueError("Could not read OpenMVS texture")
-        h, w = image.shape[:2]
-        scale = min(1, (spacing - 2*gutter) / max(w, h))
-        w, h = max(1, round(w * scale)), max(1, round(h * scale))
-        image = cv2.resize(image, (w, h), interpolation=cv2.INTER_AREA)
-        image = cv2.copyMakeBorder(image, gutter, gutter, gutter, gutter, cv2.BORDER_REPLICATE)
-        x, y = (i % columns) * spacing, (i // columns) * spacing
-        atlas[y:y+h+2*gutter, x:x+w+2*gutter] = image
-        transforms.append(((x + gutter) / atlas.shape[1], (y + gutter) / atlas.shape[0],
-                           w / atlas.shape[1], h / atlas.shape[0]))
-    return atlas, np.asarray(transforms, np.float32), True
-
-
-def y_up_basis(up):
-    # Choose a stable perpendicular axis. x cross y is z, so winding is kept.
-    hint = np.eye(3)[np.argmin(np.abs(up))]
-    x = np.cross(up, hint)
-    x /= np.linalg.norm(x)
-    return np.column_stack([x, up, np.cross(x, up)])
-
-
-def oriented(vertices, axes):
-    vertices = np.asarray(vertices @ axes, dtype=np.float32)
+def oriented(vertices):
+    """Z up to glTF's Y up, centred on x and z with the base on y=0."""
+    vertices = np.asarray(vertices[:, [0, 2, 1]] * (1, 1, -1), dtype=np.float32)
     low, high = vertices.min(axis=0), vertices.max(axis=0)
     centre = (low + high) / 2
     centre[1] = low[1]
@@ -229,80 +136,27 @@ def read_glb(path, size_limit=10 << 20, triangles_limit=100_000, atlas_limit=409
     atlas = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
     if atlas is None or max(atlas.shape[:2]) > atlas_limit:
         raise ValueError("Invalid JPEG atlas")
-    check_texture(xyz, faces, uv, atlas)
     return xyz, faces, uv, atlas
 
 
-def check_texture(xyz, faces, uv, atlas):
-    a, b, c = xyz[faces].transpose(1, 0, 2)
-    area = np.linalg.norm(np.cross(b - a, c - a), axis=1)
-    total = area.sum(dtype=np.float64)
-    if not np.isfinite(total) or total <= 0:
-        raise ValueError("GLB has no surface area")
-    height, width = atlas.shape[:2]
-    uv_corners = uv[faces]
-    missing = 0.0
-    # Sample strictly inside each face so atlas gutters do not dominate the result.
-    for weights in ([1/3, 1/3, 1/3], [0.6, 0.2, 0.2], [0.2, 0.6, 0.2], [0.2, 0.2, 0.6]):
-        samples = np.asarray(weights) @ uv_corners
-        x, y = np.minimum((samples * (width, height)).astype(np.intp), (width - 1, height - 1)).T
-        blue, green, red = atlas[y, x].T
-        black = (blue < 20) & (green < 20) & (red < 20)
-        empty = (blue > 215) & (green < 40) & (red > 215)
-        missing += area[black | empty].sum(dtype=np.float64)
-    fraction = missing / (4 * total)
-    if fraction > 0.05:
-        raise ValueError(f"GLB atlas has {fraction:.1%} nearly black or empty sampled surface")
-
-
-def export_model(path, obj, up, config, compromises, warnings):
-    vertices, uv, corners, textures = read_obj(obj)
-    bare = corners[:, :, 0]
-    p, q, r = vertices[bare].transpose(1, 0, 2)
-    face_normals = np.cross(q-p, r-p)
-    nonzero = np.linalg.norm(face_normals, axis=1) > 0
-    corners, bare, face_normals = corners[nonzero], bare[nonzero], face_normals[nonzero]
-    if len(bare) < 100:
-        raise ValueError("Too few faces after texturing")
-    # Accumulate normals across UV seams using the original position indices.
-    normals = np.zeros_like(vertices)
-    np.add.at(normals, bare.ravel(), np.repeat(face_normals, 3, axis=0))
-    referenced, index = np.unique(corners.reshape(-1, 3), axis=0, return_inverse=True)
-    position_index, uv_index, material_index = referenced.T
-    axes = y_up_basis(up)
-    positions = oriented(vertices[position_index], axes)
-    unit_normals = normals[position_index]
-    lengths = np.linalg.norm(unit_normals, axis=1, keepdims=True)
-    unit_normals[lengths[:, 0] == 0] = up
-    unit_normals /= np.linalg.norm(unit_normals, axis=1, keepdims=True)
-    unit_normals = unit_normals @ axes
+def export_model(path, vertices, faces, uv, atlas, config, compromises):
+    normals = vertex_normals(vertices, faces)
+    corners = np.column_stack([faces.ravel(), uv.reshape(-1, 2)])
+    _, first, index = np.unique(corners, axis=0, return_index=True, return_inverse=True)
+    source = faces.ravel()[first]
+    # Models have no scale, so make the longest side one unit.
+    positions = oriented(vertices / np.ptp(vertices, axis=0).max())[source]
+    normals = normals[source][:, [0, 2, 1]] * (1, 1, -1)
+    uv = np.clip(uv.reshape(-1, 2)[first], 0, 1)
     faces = index.reshape(-1, 3)
-    raw_uv = np.clip(uv[uv_index] * (1, -1) + (0, 1), 0, 1)
-
-    atlas, transforms, packed = make_atlas(textures, config.atlas)
-    maps = transforms[material_index]
-    packed_uv = np.asarray(raw_uv * maps[:, 2:] + maps[:, :2], dtype=np.float32)
-    # OpenMVS uses a special patch with identical UVs on unobserved faces.
-    patch_triangle = packed_uv[faces]
-    empty = np.all(patch_triangle[:, 0] == patch_triangle[:, 1], axis=1)
-    empty &= np.all(patch_triangle[:, 0] == patch_triangle[:, 2], axis=1)
-    area = np.linalg.norm(face_normals, axis=1)
-    missing = float(np.sum(area[empty]) / np.sum(area))
-    if missing > 0.005:
-        warnings.append(f"Sekitar {missing:.0%} permukaan tidak terliput tekstur foto.")
-    if packed:
-        compromises.append("Lembar tekstur dipadatkan menjadi satu atlas JPEG.")
-    for scale in (1, 0.75, 0.5, 0.375):
-        width, height = (max(1, round(s * scale)) for s in atlas.shape[1::-1])
-        reduced = atlas if scale == 1 else cv2.resize(atlas, (width, height), interpolation=cv2.INTER_AREA)
-        for quality in (89, 77, 65):
-            ok, jpeg = cv2.imencode(".jpg", reduced, [cv2.IMWRITE_JPEG_QUALITY, quality])
-            if not ok:
-                raise ValueError("Could not encode JPEG atlas")
-            pack_glb(path, positions, unit_normals, packed_uv, faces, jpeg.tobytes())
-            if path.stat().st_size <= config.glb_limit:
-                if scale < 1 or quality < 89:
-                    compromises.append(f"Atlas diperkecil atau dikompresi ke {width} × {height} piksel, kualitas JPEG {quality}.")
-                xyz, checked_faces, _, image = read_glb(path, config.glb_limit, config.triangles, config.atlas)
-                return len(checked_faces), list(image.shape[1::-1]), len(xyz), missing
+    for quality in (90, 80, 65):
+        ok, jpeg = cv2.imencode(".jpg", atlas, [cv2.IMWRITE_JPEG_QUALITY, quality])
+        if not ok:
+            raise ValueError("Could not encode JPEG atlas")
+        pack_glb(path, positions, normals, uv, faces, jpeg.tobytes())
+        if path.stat().st_size <= config.glb_limit:
+            if quality < 90:
+                compromises.append(f"Tekstur dikompresi ke kualitas JPEG {quality}.")
+            xyz, checked, _, _ = read_glb(path, config.glb_limit, config.triangles, config.atlas)
+            return len(checked), len(xyz)
     raise ValueError("GLB exceeds the file size limit")

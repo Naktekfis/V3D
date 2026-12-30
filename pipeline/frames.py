@@ -19,6 +19,8 @@ class CaptureError(Exception):
 
 
 MIN_VIEWS = 8
+# Movement in pixels, at 512 pixels a side, once a new view shares too little to track.
+LOST = 60
 MAX_BYTES = 2 << 30
 MAX_PHOTOS = 120
 MIN_DURATION, MAX_DURATION = 2, 180
@@ -99,28 +101,42 @@ def track(gray):
     return cv2.goodFeaturesToTrack(gray, 320, 0.012, 7, blockSize=5)
 
 
-def moved(previous, current, features):
+def motion(previous, current, features):
+    """Median pixels the picture moved, 0 when it is too little to be a new view."""
     if previous.shape != current.shape:
-        return True
+        return LOST
     if features is None or len(features) < 14:
-        return False
+        return 0
     if np.mean(cv2.absdiff(previous, current)) < 1.5:
-        return False
+        return 0
     params = dict(winSize=(19, 19), maxLevel=3)
     following, status, _ = cv2.calcOpticalFlowPyrLK(previous, current, features, None, **params)
     if following is None:
-        return False
+        return 0
     back, back_status, _ = cv2.calcOpticalFlowPyrLK(current, previous, following, None, **params)
     if back is None:
-        return False
+        return 0
     reliable = (status[:, 0].astype(bool) & back_status[:, 0].astype(bool)
                 & (np.linalg.norm((features - back)[:, 0], axis=1) < 1.1))
     if reliable.sum() < 14:
         # An abrupt viewpoint jump can leave few tracks. Require a substantial
         # structural change, not just exposure or a noisy stationary frame.
-        return np.corrcoef(previous[::4, ::4].ravel(), current[::4, ::4].ravel())[0, 1] < 0.80
-    motion = np.linalg.norm((following - features)[reliable, 0], axis=1)
-    return np.median(motion) >= 2.2 and np.quantile(motion, 0.7) >= 3.1
+        return LOST * (np.corrcoef(previous[::4, ::4].ravel(), current[::4, ::4].ravel())[0, 1] < 0.80)
+    shift = np.linalg.norm((following - features)[reliable, 0], axis=1)
+    return min(LOST, np.median(shift)) * (np.median(shift) >= 2.2 and np.quantile(shift, 0.7) >= 3.1)
+
+
+def spread(frames, count):
+    """The sharpest frame of each equal share of the movement, never fewer than count."""
+    group = np.array([frame[2] for frame in frames])
+    group = ((group - group[0]) / (group[-1] - group[0]) * count).astype(int).clip(0, count - 1)
+    best = {}
+    for i, k in enumerate(group):
+        if k not in best or frames[i][0] > frames[best[k]][0]:
+            best[k] = i
+    # Shares that a jump skipped go to the sharpest frames still left.
+    rest = sorted(set(range(len(frames))) - set(best.values()), key=lambda i: -frames[i][0])
+    return [frames[i] for i in sorted([*best.values(), *rest[:count - len(best)]])]
 
 
 def write_jpeg(path, image):
@@ -136,7 +152,7 @@ def video_candidates(source, scratch, budget, edge, threads, compromises):
     # Sample in presentation time before searching for the sharpest frame in
     # each window, so variable frame rate does not skew the orbit coverage.
     rate = min(24, max(4, math.ceil(4 * budget / duration)))
-    bins = min(2 * budget, max(1, int(duration * rate)))
+    bins = min(3 * budget, max(1, int(duration * rate)))
     options = [
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
         "-protocol_whitelist", "file", "-format_whitelist", VIDEO_FORMATS,
@@ -240,6 +256,7 @@ def select_frames(kind, source, work, config, compromises):
     previous = None
     features = None
     seen = []
+    travelled = 0
     for score, path in sharp:
         _, gray = describe(cv2.imread(str(path)))
         signature = cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
@@ -247,17 +264,19 @@ def select_frames(kind, source, work, config, compromises):
         signature /= max(1, np.linalg.norm(signature))
         if kind == "photos" and any(np.sum(signature * item) > 0.999 for item in seen):
             continue
-        if previous is None or moved(previous, gray, features):
-            accepted.append((score, path))
+        step = LOST if previous is None else motion(previous, gray, features)
+        if step:
+            travelled += step
+            accepted.append((score, path, travelled))
             previous = gray
             features = track(gray)
             seen.append(signature)
     if len(accepted) < MIN_VIEWS:
         raise CaptureError("too_few_views", NEED_VIEWS)
     if len(accepted) > config.frames:
-        groups = np.array_split(np.arange(len(accepted)), config.frames)
-        accepted = [max((accepted[i] for i in group), key=lambda item: item[0]) for group in groups]
-    for i, (_, path) in enumerate(accepted):
+        # Spread them over the movement: a quick turn needs as many frames as a slow one.
+        accepted = spread(accepted, config.frames)
+    for i, (_, path, _) in enumerate(accepted):
         path.replace(images / f"{i:04}.jpg")
     for path in scratch.iterdir():
         path.unlink()

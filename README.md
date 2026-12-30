@@ -22,9 +22,10 @@ What it does not do well: transparent, mirror-like or very thin objects; hollows
 | `android/` | Kotlin app: guided recording, resumable upload, 3D viewer |
 | `server/` | HTTPS job server and the worker that feeds the pipeline, Python standard library only |
 | `pipeline/` | Video to `model.glb` and `metrics.json` |
+| `jetson/` | Containers for a Jetson Nano and the switch between projects |
 | `mat/` | Printable tracking mats and their generator |
 
-The pipeline picks sharp frames, finds the camera positions (COLMAP, or the tags on the mat), cuts the object out of every frame (IS-Net), carves a solid shape from the outlines, then simplifies it and bakes the texture. There are three presets: `fast`, `preview` and `detail`. On a Jetson Nano 4 GB a preview took 8 and 11 minutes for two test videos, and about 4 minutes on a mat. `fast` takes about half as long: 5 minutes 20 seconds instead of 11 minutes, and under 2 minutes on a mat.
+The pipeline picks sharp frames, finds the camera positions (COLMAP, or the tags on the mat), cuts the object out of every frame (IS-Net), carves a solid shape from the outlines, then simplifies it and bakes the texture. There are three presets: `fast`, `preview` and `detail`. On a Jetson Nano 4 GB a preview took 8 and 11 minutes for two test videos, and just over 3 minutes on a mat. `fast` takes about half as long: 5 minutes 20 seconds instead of 11 minutes, and under 2 minutes on a mat.
 
 Phones register themselves on first start. Guests have daily limits, set at the top of `server/server.py`. `server/invite.py list` and `revoke` manage them.
 
@@ -43,7 +44,7 @@ You need Docker, Python 3 and OpenSSL. The commands start in the root of the rep
 2. Start the server:
 
    ```sh
-   server/run-jetson.sh
+   server/run.sh
    ```
 
 3. Put `isnet-general-use.onnx` in `.cache/models/` and build the pipeline. The build checks the file's hash:
@@ -53,7 +54,20 @@ You need Docker, Python 3 and OpenSSL. The commands start in the root of the rep
    pipeline/run.sh --type video --input object.mp4 --out result --preset preview
    ```
 
-4. Run `server/worker.py` as a service. `server/vt3d-worker-laptop.service` uses Docker. `server/vt3d-worker-jetson.service` runs `pipeline/run-jetson.sh` without Docker, inside bubblewrap, and uses the GPU through TensorRT; `pipeline/gpu_segment.cpp` lists the build steps.
+4. Run `server/worker.py` as a service. `server/vt3d-worker-laptop.service` does this on a laptop. On a Jetson, use the containers below instead of steps 2 to 4.
+
+### On a Jetson Nano
+
+`jetson/install.sh` builds and starts the server, the worker and Tailscale as three containers. The worker uses the GPU and the video decoder through the NVIDIA runtime of JetPack 4.6. It expects `server/`, `pipeline/` and `jetson/` next to three folders that are not in this repository: `bundle/` (Python and COLMAP for arm64), `models/` (`isnet-general-use.onnx`) and `gpu/` (see `pipeline/gpu_segment.cpp` for the build steps).
+
+```sh
+sudo sh jetson/install.sh             # also after every update
+sudo sh jetson/project.sh off vt3d    # free the memory for something else
+sudo sh jetson/project.sh on vt3d     # stops the other project, then starts this one
+sudo sh jetson/project.sh status
+```
+
+The Nano has memory for one project at a time. Any container joins the switch with `docker run --label project=NAME`. Switching off in the middle of a recording is safe: it starts again when Vt3D is back on.
 
 ## Build the app
 

@@ -323,9 +323,9 @@ def run_job(lease, workspace):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default=os.getenv("ABADI3D_URL"))
-    parser.add_argument("--fingerprint", default=os.getenv("ABADI3D_FINGERPRINT"))
-    parser.add_argument("--token-file", type=Path, default=os.getenv("ABADI3D_TOKEN_FILE"))
+    parser.add_argument("--url", default=os.getenv("VT3D_URL"))
+    parser.add_argument("--fingerprint", default=os.getenv("VT3D_FINGERPRINT"))
+    parser.add_argument("--token-file", type=Path, default=os.getenv("VT3D_TOKEN_FILE"))
     parser.add_argument("--presets", nargs="+", choices=["preview", "detail"], required=True)
     parser.add_argument("--pipeline", type=Path,
                         default=Path(__file__).resolve().parents[1] / "pipeline" / "run.sh")

@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Abadi3D"
+rootProject.name = "Vt3D"
 include(":app")

@@ -26,15 +26,15 @@ fun quoted(value: String) = buildString {
 }
 
 android {
-    namespace = "id.abadi3d.app"
+    namespace = "id.vt3d.app"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "id.abadi3d.app"
+        applicationId = "id.vt3d.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.0-beta1"
 
         mapOf(
             "SERVER_URL" to "server.url",
@@ -93,7 +93,7 @@ tasks.register<Copy>("exportApk") {
     dependsOn("assembleDebug")
     from(layout.buildDirectory.file("outputs/apk/debug/app-debug.apk"))
     into(rootProject.layout.buildDirectory)
-    rename { "abadi3d.apk" }
+    rename { "vt3d-debug.apk" }
 }
 
 tasks.register<Copy>("exportRelease") {

@@ -7,8 +7,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=tpt
-EnvironmentFile=/home/tpt/abadi3d/server/private/worker.env
-ExecStart=/usr/bin/python3 -B /home/tpt/abadi3d/server/worker.py --presets preview detail --pipeline /home/tpt/abadi3d/pipeline/run-jetson.sh --work-dir /home/tpt/abadi3d/server/private/work
+EnvironmentFile=/home/tpt/vt3d/server/private/worker.env
+ExecStart=/usr/bin/python3 -B /home/tpt/vt3d/server/worker.py --presets preview detail --pipeline /home/tpt/vt3d/pipeline/run-jetson.sh --work-dir /home/tpt/vt3d/server/private/work
 Restart=always
 RestartSec=15
 Nice=10
@@ -23,8 +23,8 @@ CapabilityBoundingSet=
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/home/tpt/abadi3d/server/private/work
-InaccessiblePaths=-/home/tpt/tpt-rfid -/home/tpt/hmi-backups -/home/tpt/.ssh -/home/tpt/abadi3d/server/data
+ReadWritePaths=/home/tpt/vt3d/server/private/work
+InaccessiblePaths=-/home/tpt/tpt-rfid -/home/tpt/hmi-backups -/home/tpt/.ssh -/home/tpt/vt3d/server/data
 
 [Install]
 WantedBy=multi-user.target

@@ -1,4 +1,4 @@
-package id.abadi3d.app
+package id.vt3d.app
 
 import android.opengl.GLES30.GL_FLOAT
 import android.opengl.GLES30.GL_UNSIGNED_BYTE

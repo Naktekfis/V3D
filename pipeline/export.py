@@ -20,7 +20,7 @@ def oriented(vertices):
 
 def pack_glb(path, positions, normals, uv, faces, jpeg):
     doc = {
-        "asset": {"version": "2.0", "generator": "abadi3d"},
+        "asset": {"version": "2.0", "generator": "vt3d"},
         "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
         "meshes": [{"primitives": [{
             "mode": 4, "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},

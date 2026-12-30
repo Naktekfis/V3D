@@ -1,4 +1,4 @@
-package id.abadi3d.app
+package id.vt3d.app
 
 import kotlin.math.acos
 import kotlin.math.asin

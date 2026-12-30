@@ -48,7 +48,7 @@ def provision(root):
                 directory.mkdir()
                 subprocess.run([
                     "openssl", "req", "-x509", "-newkey", "rsa:3072", "-nodes",
-                    "-sha256", "-days", "3650", "-subj", "/CN=abadi3d",
+                    "-sha256", "-days", "3650", "-subj", "/CN=vt3d",
                     "-keyout", str(directory / "tls.priv"), "-out", str(directory / "tls.crt"),
                 ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 for path in directory.iterdir():

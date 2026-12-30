@@ -280,5 +280,5 @@ def main(work):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="abadi3d-badvideo-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="vt3d-badvideo-") as scratch:
         sys.exit(main(Path(scratch)))

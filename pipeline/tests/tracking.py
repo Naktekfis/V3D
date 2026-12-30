@@ -66,7 +66,7 @@ def photograph(page, i, rng):
 
 def test_mat(name):
     rng, page = np.random.default_rng(3), sheet(name)
-    with tempfile.TemporaryDirectory(prefix="abadi3d-mat-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="vt3d-mat-") as scratch:
         work = Path(scratch)
         (work / "images").mkdir()
         eyes = {}
@@ -105,7 +105,7 @@ def test_mat(name):
 
 
 def test_no_mat():
-    with tempfile.TemporaryDirectory(prefix="abadi3d-mat-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="vt3d-mat-") as scratch:
         work = Path(scratch)
         (work / "images").mkdir()
         page = np.random.default_rng(1).integers(0, 255, (1485, 2100), np.uint8)

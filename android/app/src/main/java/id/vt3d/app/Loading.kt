@@ -1,4 +1,4 @@
-package id.abadi3d.app
+package id.vt3d.app
 
 internal data class LoadingMessage(val model: String, val line: String)
 

@@ -21,4 +21,4 @@ $docker build -t "$image" "$server_dir"
 exec $docker run -d --name abadi3d-server --restart unless-stopped \
     --read-only --cap-drop ALL --security-opt no-new-privileges \
     --user "$run_uid:$run_gid" --memory 128m --memory-swap 128m \
-    -p 8443:8443 --mount "type=bind,src=$data_dir,dst=/data" "$image"
+    -p 8443:8443 --mount "type=bind,src=$data_dir,dst=/data" "$image" "$@"

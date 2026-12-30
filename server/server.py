@@ -31,6 +31,9 @@ OWNER = "owner"
 DAY = 24 * 3600
 GUEST_UNFINISHED = 2
 GUEST_DAILY = 10
+# A phone can register again, so these two bound what strangers can use up in a day.
+ALL_GUESTS_DAILY = 40
+REGISTRATIONS_DAILY = 50
 INVITE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 INVITE_LENGTH = 12
 INVITE_SECONDS = 7 * DAY
@@ -154,6 +157,19 @@ class Store:
             """, (digest(token.encode()), digest(code.encode()), now())).rowcount
             if not changed:
                 raise invalid
+        return token
+
+    def register(self):
+        """Access for a phone that opens the app for the first time, without an invitation."""
+        token, timestamp = secrets.token_urlsafe(32), now()
+        with self.lock, self.db:
+            recent = self.db.execute("SELECT COUNT(*) FROM phones WHERE name='auto' AND expires>?",
+                                     (timestamp - DAY,)).fetchone()[0]
+            if recent >= REGISTRATIONS_DAILY:
+                raise Error(429, "rate_limited", "Daily registration limit reached")
+            # For these phones, expires holds the time of registration.
+            self.db.execute("INSERT INTO phones(id,name,expires,token_hash) VALUES(?,'auto',?,?)",
+                            (secrets.token_hex(16), timestamp, digest(token.encode())))
         return token
 
     def guest(self, token_hash):
@@ -327,7 +343,9 @@ class Store:
                 daily = self.db.execute("""
                     SELECT COUNT(*) FROM guest_creations WHERE phone=? AND created>?
                 """, (phone, timestamp - DAY)).fetchone()[0]
-                if daily >= GUEST_DAILY:
+                everyone = self.db.execute("SELECT COUNT(*) FROM guest_creations WHERE created>?",
+                                           (timestamp - DAY,)).fetchone()[0]
+                if daily >= GUEST_DAILY or everyone >= ALL_GUESTS_DAILY:
                     raise Error(429, "daily_limit", "Daily job limit reached")
                 unfinished = self.db.execute("""
                     SELECT COUNT(*) FROM jobs WHERE phone=? AND state IN ('uploading','queued','running')
@@ -345,8 +363,7 @@ class Store:
                     VALUES(?,?,?,'uploading',?,?,?,?)
                 """, (job_id, key, request, total, timestamp, timestamp, phone))
                 if phone != OWNER:
-                    self.db.execute("DELETE FROM guest_creations WHERE phone=? AND created<=?",
-                                    (phone, timestamp - DAY))
+                    self.db.execute("DELETE FROM guest_creations WHERE created<=?", (timestamp - DAY,))
                     self.db.execute("INSERT INTO guest_creations VALUES(?,?)", (phone, timestamp))
             return 201, dict(id=job_id, offset=0, chunk_bytes=CHUNK)
 
@@ -433,7 +450,7 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body=None):
         self.send_response(status)
         self.send_header("Connection", "close")
-        if getattr(self, "path", None) == "/v1/redeem":
+        if getattr(self, "path", None) in ("/v1/redeem", "/v1/register"):
             self.send_header("Cache-Control", "no-store")
             if status == 429:
                 self.send_header("Retry-After", str(REDEEM_INTERVAL))
@@ -647,6 +664,9 @@ class Handler(BaseHTTPRequestHandler):
             if set(body) != {"code"}:
                 raise bad("Expected code")
             return self.reply(201, dict(token=self.store.redeem(body["code"])))
+        if path == "/v1/register" and method == "POST" and self.store.args.open_registration:
+            self.store.take_redeem_slot()
+            return self.reply(201, dict(token=self.store.register()))
         auth = self.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
             raise unauthorized()
@@ -844,6 +864,8 @@ def main():
     parser.add_argument("--store-bytes", type=int, default=12 * (1 << 30))
     parser.add_argument("--free-bytes", type=int, default=10 * (1 << 30))
     parser.add_argument("--clients", type=int, default=12)
+    parser.add_argument("--open-registration", action="store_true",
+                        help="Let any phone with the app register itself, within daily limits")
     args = parser.parse_args()
     if (min(args.lease_seconds, args.idle_seconds, args.request_seconds,
             args.upload_seconds, args.store_bytes, args.clients) <= 0

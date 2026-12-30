@@ -555,7 +555,7 @@ class TestAccess(unittest.TestCase):
         self.data = Path(temp.name)
         self.phone = "owner"
         self.worker = "worker"
-        self.args = SimpleNamespace(data=self.data, lease_seconds=300, retention_seconds=3600,
+        self.args = SimpleNamespace(open_registration=False, data=self.data, lease_seconds=300, retention_seconds=3600,
                                     upload_seconds=3600, store_bytes=1 << 30, free_bytes=0,
                                     request_seconds=30)
 
@@ -676,6 +676,32 @@ class TestAccess(unittest.TestCase):
         self.assertEqual(self.req("POST", "/redeem", b"x" * 257)[1]["error"], "body_too_large")
         self.assertEqual(self.req("POST", "/redeem", b"{")[1]["error"], "bad_request")
         self.assertEqual(self.redeem(code, {"Transfer-Encoding": "chunked"})[0], 400)
+
+    def test_self_registration_and_shared_daily_limit(self):
+        self.start()
+        self.assertEqual(self.req("POST", "/register")[0], 401)
+        self.args.open_registration = True
+        tokens = []
+        for _ in range(3):
+            status, reply, headers = self.req("POST", "/register")
+            self.assertEqual(status, 201)
+            self.assertIn(b"Cache-Control: no-store", headers)
+            tokens.append(reply["token"])
+        self.assertEqual(len(set(tokens)), 3)
+        job = self.create("mine", tokens[0])[1]["id"]
+        self.assertEqual(self.req("GET", "/jobs/" + job, token=tokens[1])[0], 404)
+        with patch("server.ALL_GUESTS_DAILY", 2):
+            self.assertEqual(self.create("second", tokens[1])[0], 201)
+            self.assertEqual(self.create("third", tokens[2])[1]["error"], "daily_limit")
+            self.assertEqual(self.create("owner", self.phone)[0], 201)
+            with self.store.db:
+                self.store.db.execute("UPDATE guest_creations SET created=created-?", (DAY,))
+            self.assertEqual(self.create("third", tokens[2])[0], 201)
+        with patch("server.REGISTRATIONS_DAILY", 3):
+            self.assertEqual(self.req("POST", "/register")[0], 429)
+        self.admin("revoke", self.phones()[0]["id"])
+        self.assertEqual(sorted(self.req("GET", "/jobs", token=token)[0] for token in tokens),
+                         [200, 200, 401])
 
     def test_concurrent_redeems(self):
         self.start()

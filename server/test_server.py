@@ -1,0 +1,543 @@
+"""Run with python3 server/test_server.py [--large]. Requires loopback TCP."""
+
+import concurrent.futures
+import hashlib
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+
+from server import CHUNK, MIB, PUMP, Handler, Store
+from setup import provision
+from worker import Client, PinError, pipeline
+
+HERE = Path(__file__).resolve().parent
+PYTHON = sys.executable
+LARGE = "--large" in sys.argv
+LOCAL = "--local" in sys.argv
+for option in ("--large", "--local"):
+    if option in sys.argv:
+        sys.argv.remove(option)
+
+FAKE_PIPELINE = """#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+source = Path(args["--input"])
+out = Path(args["--out"])
+if source.is_dir():
+    data = [file.read_bytes() for file in sorted(source.iterdir())]
+    assert data == [b"one", b"second"], data
+else:
+    data = source.read_bytes()
+print("STAGE frames", flush=True)
+if data == b"hold" and not Path(os.environ["TEST_MARKER"]).exists():
+    Path(os.environ["TEST_MARKER"]).write_text(str(os.getpid()))
+    time.sleep(30)
+if data == b"invalid":
+    (out / "error.json").write_text(json.dumps(dict(
+        code="too_blurry", message="Rekam ulang dengan gerakan lebih pelan.")))
+    sys.exit(2)
+print("STAGE export", flush=True)
+(out / "model.glb").write_bytes(b"glTF-test-model")
+(out / "metrics.json").write_text(json.dumps(dict(scale="unknown", compromises=[])))
+"""
+
+CRASH_SERVER = """
+import os
+import signal
+import sys
+import server
+
+real_fsync = os.fsync
+marker = sys.argv.pop(1)
+
+def stop_before_commit(fd):
+    real_fsync(fd)
+    if (os.readlink(f"/proc/self/fd/{fd}").endswith("/source")
+            and os.fstat(fd).st_size == 2 * server.CHUNK):
+        with open(marker, "w"):
+            pass
+        os.kill(os.getpid(), signal.SIGSTOP)
+
+os.fsync = stop_before_commit
+server.main()
+"""
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def wait_for(check, seconds=12):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        result = check()
+        if result:
+            return result
+        time.sleep(0.04)
+    raise AssertionError("Condition timed out")
+
+
+class TestServer(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.data = self.root / "data"
+        self.cert = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.cert.check_hostname = False
+        self.cert.verify_mode = ssl.CERT_NONE
+        self.pipeline = self.root / "fake"
+        self.pipeline.write_text(FAKE_PIPELINE)
+        self.pipeline.chmod(0o700)
+        self.marker = self.root / "pipeline-pid"
+        self.setup_command = [
+            PYTHON, str(HERE / "setup.py"), "--directory", str(self.root),
+            "--url", "https://localhost:8443",
+        ]
+        output = subprocess.check_output(self.setup_command, text=True)
+        props = dict(line.split("=", 1) for line in output.splitlines())
+        self.phone = props["server.token"]
+        self.pin = props["server.fingerprint"]
+        self.token_path = self.root / "private" / "worker.token"
+        self.worker = self.token_path.read_text().strip()
+        self.proc = None
+        self.addCleanup(self.stop)
+
+    def stop(self):
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                self.proc.kill()
+            self.proc.wait(timeout=10)
+            self.proc.stdout.close()
+            self.proc = None
+
+    def start(self, *options, crash=False):
+        command = ([PYTHON, "-c", CRASH_SERVER, str(self.root / "fsynced")]
+                   if crash else [PYTHON, str(HERE / "server.py")])
+        self.proc = subprocess.Popen(command + [
+            "--data", str(self.data), "--bind", "127.0.0.1", "--port", "0",
+            "--lease-seconds", "1.5", "--retention-seconds", "0.6",
+            "--idle-seconds", "1", "--request-seconds", "30", *options,
+        ], cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        line = self.proc.stdout.readline()
+        if not line.startswith("HTTPS listening on port "):
+            self.fail("Test subprocess failed to start: " + line + self.proc.stdout.read())
+        self.port = int(line.split()[-1])
+
+    def req(self, method, path, body=None, *, token=None, headers=None):
+        conn = http.client.HTTPSConnection("127.0.0.1", self.port, timeout=5,
+                                           context=self.cert)
+        request_headers = {"Authorization": "Bearer " + (self.phone if token is None else token)}
+        request_headers.update(headers or {})
+        if isinstance(body, dict):
+            body = json.dumps(body).encode()
+            request_headers["Content-Type"] = "application/json"
+        try:
+            conn.request(method, "/v1" + path, body, request_headers)
+            with conn.getresponse() as response:
+                data = response.read()
+                if response.getheader("Content-Type") == "application/json":
+                    data = json.loads(data)
+                return response.status, data, response.headers
+        finally:
+            conn.close()
+
+    def create(self, key, sizes, preset="preview", kind="video"):
+        return self.req("POST", "/jobs", dict(key=key, name=key, type=kind,
+                                             sizes=sizes, preset=preset))
+
+    def state(self, job):
+        return self.req("GET", f"/jobs/{job}")[1]
+
+    def chunk(self, job, start, payload, total, hash_value=None):
+        return self.req("PUT", f"/jobs/{job}/source", payload, headers={
+            "Content-Range": f"bytes {start}-{start + len(payload) - 1}/{total}",
+            "X-Chunk-SHA256": hash_value or sha(payload),
+        })
+
+    def job(self, key, data, preset="preview", sizes=None):
+        status, job, _ = self.create(key, sizes or [len(data)], preset,
+                                     "photos" if sizes else "video")
+        self.assertEqual(status, 201)
+        job_id = job["id"]
+        self.assertEqual(self.chunk(job_id, 0, data, len(data))[0], 200)
+        return job_id
+
+    def claim(self, *presets):
+        return self.req("POST", "/claim", {"presets": list(presets)}, token=self.worker)
+
+    def call(self, job, method, action, body=None):
+        headers = {"X-Lease": job["lease"]}
+        if isinstance(body, bytes):
+            headers["X-Content-SHA256"] = sha(body)
+        return self.req(method, f'/jobs/{job["id"]}/{action}', body,
+                        token=self.worker, headers=headers)
+
+    def launch_worker(self, preset="preview", **env):
+        proc = subprocess.Popen([
+            PYTHON, str(HERE / "worker.py"), "--once", "--presets", preset,
+            "--url", f"https://127.0.0.1:{self.port}", "--fingerprint", self.pin,
+            "--token-file", str(self.token_path), "--pipeline", str(self.pipeline),
+            "--work-dir", str(self.root / f"work-{preset}"),
+            "--lease-seconds", "1.5", "--heartbeat-seconds", "0.15", "--timeout", "1",
+        ], env={**os.environ, "TEST_MARKER": str(self.marker), **env})
+        self.addCleanup(self.stop_worker, proc)
+        return proc
+
+    @staticmethod
+    def stop_worker(proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+
+    def test_setup_roles_pin_and_handshake(self):
+        self.start()
+        output = subprocess.check_output(self.setup_command, text=True)
+        self.assertIn("server.token=" + self.phone, output)
+        self.assertIn("server.fingerprint=" + self.pin, output)
+        for token in (self.token_path, self.root / "private" / "phone.token",
+                      self.data / "tls" / "tls.priv"):
+            self.assertEqual(token.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.req("GET", "/health", token="wrong")[0], 401)
+        self.assertEqual(self.req("GET", "/health", token=self.worker)[0], 200)
+        self.assertEqual(self.req("GET", "/jobs", token=self.worker)[0], 403)
+        self.assertEqual(self.req("POST", "/claim", {"presets": ["preview"]})[0], 403)
+        wrong = Client(f"https://127.0.0.1:{self.port}", self.worker, "0" * 64, 1)
+        with self.assertRaises(PinError):
+            wrong.call("GET", "/health")
+        with socket.create_connection(("127.0.0.1", self.port), timeout=2) as slow:
+            self.assertEqual(self.req("GET", "/health")[0], 200)
+            self.assertEqual(slow.recv(1), b"")
+        with socket.create_connection(("127.0.0.1", self.port), timeout=2) as raw:
+            with self.cert.wrap_socket(raw, server_hostname="localhost") as slow:
+                for part in (b"GET ", b"/v1/", b"health"):
+                    slow.sendall(part)
+                    time.sleep(0.25)
+                self.assertEqual(slow.recv(1), b"")
+
+    def test_upload_resume_killed_connection_concurrent_put_and_quota(self):
+        self.start("--store-bytes", str(CHUNK + 8))
+        total = CHUNK + 8
+        status, reply, _ = self.create("resume", [total])
+        self.assertEqual(status, 201)
+        job = reply["id"]
+        self.assertEqual(self.create("resume", [total])[0], 200)
+        self.assertEqual(self.create("resume", [total + 1])[0], 409)
+        self.assertEqual(self.create("quota", [1])[0], 507)
+        data = b"x" * CHUNK
+        with socket.create_connection(("127.0.0.1", self.port), timeout=2) as raw:
+            with self.cert.wrap_socket(raw, server_hostname="localhost") as conn:
+                message = (f"PUT /v1/jobs/{job}/source HTTP/1.1\r\n"
+                           f"Authorization: Bearer {self.phone}\r\n"
+                           f"Content-Length: {CHUNK}\r\n"
+                           f"Content-Range: bytes 0-{CHUNK - 1}/{total}\r\n"
+                           f"X-Chunk-SHA256: {sha(data)}\r\n\r\n")
+                conn.sendall(message.encode() + data[:4096])
+        self.assertEqual(self.state(job)["offset"], 0)
+        self.assertEqual(self.chunk(job, 0, data, total, "0" * 64)[0], 400)
+        self.assertEqual(self.state(job)["offset"], 0)
+        self.assertEqual(self.chunk(job, CHUNK, b"12345678", total)[1]["offset"], 0)
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda _: self.chunk(job, 0, data, total), range(2)))
+        self.assertEqual(sorted(result[0] for result in results), [200, 409])
+        self.assertEqual(self.chunk(job, CHUNK, b"12345678", total)[1]["offset"], total)
+        self.assertEqual(self.state(job)["state"], "queued")
+        self.assertEqual(self.req("DELETE", f"/jobs/{job}")[0], 204)
+        self.assertEqual(self.create("available", [1])[0], 201)
+
+    def test_early_reply_survives_body_in_flight(self):
+        self.start("--store-bytes", str(MIB))
+        job = self.job("running", b"x")
+        lease = self.claim("preview")[1]
+        uploading = self.create("uploading", [8])[1]["id"]
+        body = b"x" * CHUNK
+        ranged = {"Content-Range": f"bytes 0-{CHUNK - 1}/{CHUNK}", "X-Chunk-SHA256": sha(body)}
+        result = {"X-Lease": lease["lease"], "X-Content-SHA256": sha(body)}
+        source, model = f"/jobs/{uploading}/source", f"/jobs/{job}/results/model.glb"
+        cases = [
+            (401, "unauthorized", source, "wrong", ranged, body),
+            (403, "forbidden", source, self.worker, ranged, body),
+            (404, "not_found", f'/jobs/{"0" * 32}/source', self.phone, ranged, body),
+            (404, "not_found", "/nowhere", self.phone, ranged, body),
+            (416, "invalid_range", source, self.phone, {}, body),
+            (416, "invalid_range", source, self.phone, ranged, body),
+            (400, "bad_request", source, self.phone, {**ranged, "X-Chunk-SHA256": "no"}, body),
+            (413, "body_too_large", source, self.phone, ranged, body + b"x"),
+            (413, "body_too_large", model, self.worker, result, body + b"x"),
+            (409, "stale_lease", model, self.worker, {**result, "X-Lease": "old"}, body),
+            (507, "storage_full", model, self.worker, result, body),
+        ]
+        for status, error, path, token, headers, payload in cases:
+            with self.subTest(status=status, path=path):
+                reply = self.req("PUT", path, payload, token=token, headers=headers)
+                self.assertEqual((reply[0], reply[1]["error"]), (status, error))
+        for _ in range(10):
+            reply = self.chunk(uploading, 4, body[:4], 8)
+            self.assertEqual((reply[0], reply[1]["offset"]), (409, 0))
+
+    def test_unauthenticated_drain_is_cut_off(self):
+        self.start()
+        with socket.create_connection(("127.0.0.1", self.port), timeout=2) as raw:
+            with self.cert.wrap_socket(raw, server_hostname="localhost") as conn:
+                conn.sendall(b"PUT /v1/jobs HTTP/1.1\r\nContent-Length: 999999\r\n\r\n")
+                self.assertIn(b"401", conn.recv(PUMP))
+                started = time.monotonic()
+                with self.assertRaises(OSError):
+                    while time.monotonic() - started < 8:
+                        conn.sendall(b"x")
+                        time.sleep(0.2)
+
+    def test_disk_floor(self):
+        self.start("--free-bytes", str(1 << 59))
+        self.assertEqual(self.create("disk-floor", [1])[0], 507)
+
+    def test_sigkill_after_fsync_recovers_committed_prefix(self):
+        self.start(crash=True)
+        total = 2 * CHUNK
+        job = self.create("crash", [total])[1]["id"]
+        self.assertEqual(self.chunk(job, 0, b"a" * CHUNK, total)[0], 200)
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            put = pool.submit(self.chunk, job, CHUNK, b"b" * CHUNK, total)
+            wait_for((self.root / "fsynced").exists)
+            self.stop()
+            with self.assertRaises((OSError, http.client.HTTPException)):
+                put.result()
+        self.assertEqual((self.data / "jobs" / job / "source").stat().st_size, total)
+        self.start()
+        self.assertEqual((self.data / "jobs" / job / "source").stat().st_size, CHUNK)
+        self.assertEqual(self.create("crash", [total])[1]["offset"], CHUNK)
+        self.assertEqual(self.chunk(job, CHUNK, b"z" * CHUNK, total)[1]["offset"], total)
+        claim = self.claim("preview")[1]
+        status, source, headers = self.call(claim, "GET", "source")
+        self.assertEqual(status, 200)
+        self.assertEqual(source, b"a" * CHUNK + b"z" * CHUNK)
+        self.assertEqual(headers["X-Content-SHA256"], sha(source))
+
+    def test_parallel_preset_claims_and_stale_lease(self):
+        self.start()
+        detail = self.job("detail", b"d", "detail")
+        preview = self.job("preview", b"p")
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            claims = list(pool.map(lambda p: self.claim(p), ["preview", "detail", "preview"]))
+        self.assertEqual(sorted(row[0] for row in claims), [200, 200, 204])
+        self.assertEqual({row[1]["id"] for row in claims if row[0] == 200}, {detail, preview})
+        first = next(row[1] for row in claims if row[0] == 200 and row[1]["id"] == preview)
+        self.assertEqual(self.req("DELETE", f"/jobs/{preview}")[0], 409)
+        self.assertEqual(self.call(first, "PUT", "results/model.glb", b"old")[0], 200)
+        wait_for(lambda: self.state(preview)["state"] == "queued")
+        self.assertEqual(self.call(first, "POST", "finish")[0], 409)
+        second = self.claim("preview")[1]
+        self.assertEqual(second["attempt"], 2)
+        self.assertEqual(self.call(first, "POST", "finish")[0], 409)
+        fail = dict(permanent=False, code="temporary", message="Coba lagi.")
+        self.assertEqual(self.call(second, "POST", "fail", fail)[0], 200)
+        self.assertEqual(self.call(second, "POST", "fail", fail)[0], 200)
+        third = self.claim("preview")[1]
+        self.assertEqual(third["attempt"], 3)
+        self.assertEqual(self.call(third, "POST", "fail", fail)[0], 200)
+        self.assertEqual(self.state(preview)["state"], "failed")
+        self.assertEqual(self.claim("preview")[0], 204)
+
+    def test_worker_killed_and_retried(self):
+        self.start()
+        job = self.job("held", b"hold")
+        proc = self.launch_worker()
+        wait_for(self.marker.exists)
+        wait_for(lambda: self.state(job)["stage"] == "frames")
+        old_pipeline = int(self.marker.read_text())
+        proc.kill()
+        proc.wait(timeout=5)
+        wait_for(lambda: not Path(f"/proc/{old_pipeline}").exists())
+        wait_for(lambda: self.state(job)["state"] == "queued")
+        self.assertEqual(self.launch_worker().wait(timeout=8), 0)
+        self.assertEqual(self.state(job)["attempts"], 2)
+        self.assertEqual(self.state(job)["state"], "ready")
+        self.assertFalse(list((self.root / "work-preview").glob("job-*")))
+
+    def test_worker_resume_after_lease_lost(self):
+        self.start()
+        job = self.job("paused", b"hold")
+        proc = self.launch_worker()
+        wait_for(self.marker.exists)
+        old_pipeline = int(self.marker.read_text())
+        proc.send_signal(signal.SIGSTOP)
+        wait_for(lambda: self.state(job)["state"] == "queued")
+        next_lease = self.claim("preview")[1]
+        proc.send_signal(signal.SIGCONT)
+        self.assertEqual(proc.wait(timeout=8), 0)
+        wait_for(lambda: not Path(f"/proc/{old_pipeline}").exists())
+        self.assertEqual(self.state(job)["state"], "running")
+        self.assertEqual(self.state(job)["attempts"], 2)
+        fail = dict(permanent=True, code="bad_input", message="Rekam ulang.")
+        self.assertEqual(self.call(next_lease, "POST", "fail", fail)[0], 200)
+
+    def test_worker_permanent_photos_results_retention_delete(self):
+        self.start()
+        failed = self.job("invalid", b"invalid")
+        self.assertEqual(self.launch_worker().wait(timeout=8), 0)
+        failed_job = self.state(failed)
+        self.assertEqual((failed_job["state"], failed_job["error"], failed_job["attempts"]),
+                         ("failed", "too_blurry", 1))
+        photos = self.job("photos", b"onesecond", "detail", [3, 6])
+        self.assertEqual(self.launch_worker("detail").wait(timeout=8), 0)
+        self.assertEqual(self.state(photos)["metrics"]["scale"], "unknown")
+        folder = self.data / "jobs" / photos
+        wait_for(lambda: not (folder / "source").exists())
+        code, data, headers = self.req("GET", f"/jobs/{photos}/model.glb")
+        self.assertEqual((code, data), (200, b"glTF-test-model"))
+        self.assertEqual(headers["Content-Length"], str(len(data)))
+        self.assertEqual(headers["ETag"], '"' + sha(data) + '"')
+        self.assertEqual(self.req("DELETE", f"/jobs/{photos}")[0], 204)
+        self.assertEqual(self.req("GET", f"/jobs/{photos}")[0], 404)
+        self.assertFalse(folder.exists())
+
+    def test_finish_idempotent(self):
+        self.start()
+        job = self.job("finish", b"finish")
+        lease = self.claim("preview")[1]
+        self.assertEqual(self.call(lease, "PUT", "results/model.glb", b"model")[0], 200)
+        self.assertEqual(self.call(lease, "POST", "finish")[1]["error"], "missing_results")
+        self.assertEqual(self.call(lease, "PUT", "results/metrics.json", b"{}")[0], 200)
+        self.assertEqual(self.call(lease, "POST", "finish")[0], 200)
+        self.assertEqual(self.call(lease, "POST", "finish")[0], 200)
+        self.assertEqual(self.state(job)["state"], "ready")
+
+    @unittest.skipUnless(LARGE, "run with --large for the 1 GiB benchmark")
+    def test_upload_1_gib(self):
+        self.start()
+        total = 1024 * MIB
+        job = self.create("large", [total])[1]["id"]
+        data = b"x" * CHUNK
+        checksum = sha(data)
+        started = time.monotonic()
+        for offset in range(0, total, CHUNK):
+            self.assertEqual(self.chunk(job, offset, data, total, checksum)[1]["offset"],
+                             offset + CHUNK)
+        self.assertEqual(self.state(job)["state"], "queued")
+        lines = Path(f"/proc/{self.proc.pid}/status").read_text().splitlines()
+        peak = next(line.split(":", 1)[1].strip() for line in lines
+                    if line.startswith("VmHWM:"))
+        print(f"1 GiB TLS upload: {time.monotonic() - started:.2f} s, server peak RSS {peak}",
+              flush=True)
+        self.assertEqual(self.req("DELETE", f"/jobs/{job}")[0], 204)
+
+
+def local_smoke():
+    """Run a storage, handler and pipeline smoke without a listening socket."""
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        phone, pin = provision(root)
+        assert provision(root) == (phone, pin)
+        worker = (root / "private" / "worker.token").read_text().strip()
+        args = SimpleNamespace(data=root / "data", lease_seconds=300, retention_seconds=172800,
+                               store_bytes=12 << 30, free_bytes=10 << 30, request_seconds=900)
+        store = Store(args)
+        hashes = {role: sha(token.encode()) for role, token in
+                  (("phone", phone), ("worker", worker))}
+        server = SimpleNamespace(store=store, tokens=hashes, active_lock=threading.Lock(), active={})
+
+        class Connection:
+            def __init__(self, request):
+                self.input = io.BytesIO(request)
+                self.output = bytearray()
+
+            def makefile(self, *_):
+                return self.input
+
+            def sendall(self, data):
+                self.output.extend(data)
+
+        def request(method, path, token=phone, body=None, **headers):
+            if isinstance(body, dict):
+                body = json.dumps(body).encode()
+            body = body or b""
+            fields = {"Authorization": "Bearer " + token, "Content-Length": str(len(body)),
+                      **headers}
+            head = f"{method} /v1{path} HTTP/1.1\r\n"
+            head += "".join(f"{key}: {value}\r\n" for key, value in fields.items())
+            conn = Connection(head.encode() + b"\r\n" + body)
+            Handler(conn, ("test", 0), server)
+            head, payload = conn.output.split(b"\r\n\r\n", 1)
+            code = int(head.split()[1])
+            if b"application/json" in head:
+                payload = json.loads(payload)
+            return code, payload, head
+
+        assert request("GET", "/health")[0] == 200
+        assert request("GET", "/health", token="wrong")[0] == 401
+        assert request("GET", "/jobs", token=worker)[0] == 403
+        code, job, _ = request("POST", "/jobs", body=dict(
+            key="test", name="test", type="video", preset="preview", sizes=[4]))
+        assert code == 201
+        path = "/jobs/" + job["id"]
+        source_sha = sha(b"test")
+        assert request("PUT", path + "/source", body=b"test",
+                       **{"Content-Range": "bytes 0-3/4", "X-Chunk-SHA256": source_sha})[:2] == (
+                           200, {"offset": 4})
+        assert request("GET", "/jobs")[1][0]["state"] == "queued"
+        assert request("POST", "/claim", worker, {"presets": ["detail"]})[0] == 204
+        code, claim, _ = request("POST", "/claim", worker, {"presets": ["preview"]})
+        assert code == 200
+        lease = {"X-Lease": claim["lease"]}
+        code, data, headers = request("GET", path + "/source", worker, **lease)
+        assert code == 200 and data == b"test" and source_sha.encode() in headers
+        for name, data in (("model.glb", b"glTF-test-model"), ("metrics.json", b"{}")):
+            assert request("PUT", path + "/results/" + name, worker, data,
+                           **lease, **{"X-Content-SHA256": sha(data)})[0] == 200
+        for _ in range(2):
+            assert request("POST", path + "/finish", worker, **lease)[0] == 200
+        assert request("GET", path + "/model.glb")[1] == b"glTF-test-model"
+        assert request("DELETE", path)[0] == 204
+        print("Local HTTP handler smoke OK")
+        fake = root / "pipeline"
+        fake.write_text("#!/bin/sh\nprintf '%s\\n' 'STAGE frames'\nexit 2\n")
+        fake.chmod(0o700)
+        worker_lease = SimpleNamespace(job=dict(type="video", preset="preview"),
+                                       args=SimpleNamespace(pipeline=fake), check=lambda: None,
+                                       stopping=threading.Event(), changed=threading.Event())
+        assert pipeline(worker_lease, root / "video.mp4", root / "output") == 2
+        assert worker_lease.stage == "frames"
+        print("Local pipeline supervisor smoke OK")
+        if LARGE:
+            total = 1024 * MIB
+            _, job = store.create(dict(key="rss", name="benchmark", type="video",
+                                       sizes=[total], preset="preview"))
+            chunk = bytearray(CHUNK)
+            expected = hashlib.sha256()
+            started = time.monotonic()
+            for offset in range(0, total, CHUNK):
+                assert store.append(store.job(job["id"]), chunk) == offset + CHUNK
+                expected.update(chunk)
+            row = store.job(job["id"])
+            assert row["state"] == "queued" and row["sha256"] == expected.hexdigest()
+            lines = Path("/proc/self/status").read_text().splitlines()
+            peak = next(line.partition(":")[2].strip() for line in lines
+                        if line.startswith("VmHWM:"))
+            print(f"1 GiB file-store write: {time.monotonic() - started:.2f} s, peak RSS {peak}")
+        store.db.close()
+        store.instance.close()
+
+
+if __name__ == "__main__":
+    if LOCAL:
+        local_smoke()
+    else:
+        unittest.main(verbosity=2)

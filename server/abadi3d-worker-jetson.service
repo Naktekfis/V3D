@@ -1,0 +1,16 @@
+[Unit]
+Description=abadi3d worker (preview)
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/abadi3d/server/private/worker.env
+ExecStart=/usr/bin/env python3 -B %h/abadi3d/server/worker.py --presets preview --work-dir %h/abadi3d/server/private/work-preview
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=30
+UMask=0077
+
+[Install]
+WantedBy=default.target

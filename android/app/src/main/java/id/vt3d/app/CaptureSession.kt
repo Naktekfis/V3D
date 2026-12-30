@@ -306,7 +306,7 @@ internal class CaptureSession(
                             val seconds = event.recordingStats.recordedDurationNanos / 1_000_000_000
                             val time = String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60)
                             update(CaptureUi(orbit.hint(seconds), orbit.title(), time, canFinish = true, busy = true,
-                                lap = orbit.lap, part = orbit.lapPart, leftward = orbit.leftward))
+                                lap = orbit.lap, part = orbit.lapPart.takeUnless { orbit.still }, leftward = orbit.leftward))
                             if (context.filesDir.usableSpace < FREE_RESERVE) {
                                 note = "Video dihentikan karena ruang penyimpanan hampir habis."
                                 stop()

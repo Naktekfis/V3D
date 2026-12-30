@@ -105,7 +105,7 @@ class OrbitTest {
     fun oneHintAtATimeBySeverity() {
         val orbit = Orbit()
         assertEquals("Jaga benda utuh di layar", orbit.hint(0))
-        assertEquals("Kelilingi benda dua kali, pelan", orbit.hint(6))
+        assertEquals("Kelilingi benda atau putar alasnya", orbit.hint(6))
         orbit.run(2.0, down = 5.0)
         assertEquals("Angkat HP sedikit", orbit.hint(2))
         orbit.run(2.0, 50.0, down = 5.0)
@@ -145,6 +145,27 @@ class OrbitTest {
         assertEquals(3, orbit.lap)
         assertEquals(1f, orbit.lapPart, 0f)
         assertEquals("Lengkap, tekan untuk berhenti", orbit.hint(68))
+    }
+
+    @Test
+    fun aPhoneThatStaysPutMeansTheMatIsTurning() {
+        val orbit = Orbit()
+        orbit.run(8.0, 1.0)
+        assertEquals("Kelilingi benda atau putar alasnya", orbit.hint(8))
+        orbit.run(7.0, -1.0)
+        assertTrue(orbit.still)
+        assertEquals("Alas diputar", orbit.title())
+        assertEquals("Putar alasnya pelan, HP tetap diam", orbit.hint(15))
+        assertEquals("Baru sebentar", orbit.shortfall()!!.first)
+        orbit.run(30.0)
+        assertEquals("Angkat HP, lalu putar alas sekali lagi", orbit.hint(45))
+        assertNull(orbit.shortfall())
+        orbit.run(45.0, down = 55.0)
+        assertEquals("Cukup kalau alas sudah dua putaran", orbit.hint(90))
+        // Walking after all brings the ring back.
+        orbit.run(10.0, 8.0)
+        assertFalse(orbit.still)
+        assertEquals("Putaran 1 dari 2", orbit.title())
     }
 
     @Test

@@ -10,6 +10,8 @@ import kotlin.math.min
 internal const val LAPS = 2
 private const val MOST_LAPS = 3
 private const val ENOUGH_TURN = 300f
+private const val WALKING_TURN = 45f
+private const val MAT_LAP_MILLIS = 40_000L
 
 /** Compass direction of the back camera from a device-to-world rotation matrix, or null when it looks almost straight down. */
 internal fun cameraHeading(matrix: FloatArray): Float? {
@@ -34,6 +36,8 @@ private fun rotationBetween(a: FloatArray, b: FloatArray): Float {
 // real position tracking (ARCore) only if users fill the ring without walking around the object.
 internal class Orbit {
     private val recent = ArrayDeque<Pair<Long, FloatArray>>()
+    private var begun = -1L
+    private var elapsed = 0L
     private var last = Float.NaN
     private var total = 0f
     private var low = 0f
@@ -48,11 +52,18 @@ internal class Orbit {
     val degrees get() = high - low
     val lap get() = (degrees / 360).toInt().coerceAtMost(MOST_LAPS - 1) + 1
     val lapPart get() = (degrees / 360 - (lap - 1)).coerceAtMost(1f)
+    /**
+     * Even a slow walk has turned further by now, so it must be the mat that turns.
+     * shortcut: the turns of the mat itself are not counted, only time; read the mat in the preview if people stop too early.
+     */
+    val still get() = elapsed >= 12_000 && degrees < WALKING_TURN
     /** Facing the object while the heading grows means walking to the left around it. */
     val leftward get() = high > -low
 
     /** Takes a device-to-world rotation matrix. */
     fun add(matrix: FloatArray, millis: Long) {
+        if (begun < 0) begun = millis
+        elapsed = millis - begun
         recent.addLast(millis to matrix.copyOf())
         while (recent.size > 1 && millis - recent[1].first >= 1000) recent.removeFirst()
         val (then, old) = recent.first()
@@ -89,6 +100,7 @@ internal class Orbit {
 
     fun title() = when {
         !started -> "Merekam"
+        still -> "Alas diputar"
         lap <= LAPS -> "Putaran $lap dari $LAPS"
         else -> "Putaran $lap, boleh berhenti"
     }
@@ -102,7 +114,12 @@ internal class Orbit {
             height == Height.LOW -> "Angkat HP sedikit"
             height == Height.HIGH -> "Turunkan HP sedikit"
             seconds < 5 -> "Jaga benda utuh di layar"
-            !started -> "Kelilingi benda dua kali, pelan"
+            still -> when {
+                elapsed < MAT_LAP_MILLIS -> "Putar alasnya pelan, HP tetap diam"
+                elapsed < 2 * MAT_LAP_MILLIS -> "Angkat HP, lalu putar alas sekali lagi"
+                else -> "Cukup kalau alas sudah dua putaran"
+            }
+            !started || degrees < WALKING_TURN -> "Kelilingi benda atau putar alasnya"
             lap > LAPS && lapPart == 1f -> "Lengkap, tekan untuk berhenti"
             lap > LAPS -> "Sudah cukup, lanjut kalau mau"
             lap == 2 -> "Bagian atas terlihat, terus ke $side"
@@ -112,7 +129,9 @@ internal class Orbit {
 
     /** What stopping now costs: a title and the consequence, or null when enough was recorded or nothing is known. */
     fun shortfall(): Pair<String, String>? = when {
-        !started || degrees >= 360 + ENOUGH_TURN -> null
+        !started || degrees >= 360 + ENOUGH_TURN || still && elapsed >= MAT_LAP_MILLIS -> null
+        still -> "Baru sebentar" to
+            "Kalau alasnya belum diputar penuh, sisi yang belum terekam bisa bolong atau hilang dari model."
         degrees < ENOUGH_TURN -> "Baru ${(degrees / 3.6f).toInt()}% dari satu putaran" to
             "Sisi yang belum terekam bisa bolong atau hilang dari model."
         else -> "Bagian atasnya belum lengkap" to

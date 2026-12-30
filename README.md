@@ -11,7 +11,7 @@ Film an object with an Android phone and get a clean low-poly 3D model back. The
 3. Walk around it slowly, two loops, keeping the whole object in view. The app shows how far you are.
 4. Leave the rest to the app. Uploads wait for WiFi unless mobile data is allowed in the settings.
 
-A printed mat from [`mat/`](mat) is optional. With one of them under the object the app also shows its real size and volume; without a mat you only get the shape. Print it at 100% and lay it completely flat. `vt3d-alas-a4-potong-dua.pdf` holds two A4 mats on one A3 sheet, to be cut in half. The volume is that of the outer shape, so a cup counts as if it were full. Film the first loop low, almost level with the object, or a flat top comes out a little too tall.
+A printed mat from [`mat/`](mat) is optional. With one of them under the object the app also shows its real size and volume; without a mat you only get the shape. With the mat you can also hold the phone still and turn the mat with the object on it. Print it at 100% and lay it completely flat. `vt3d-alas-a4-potong-dua.pdf` holds two A4 mats on one A3 sheet, to be cut in half. The volume is that of the outer shape, so a cup counts as if it were full. Film the first loop low, almost level with the object, or a flat top comes out a little too tall.
 
 What it does not do well: transparent, mirror-like or very thin objects; hollows (a cup comes out solid); the side the object stands on.
 

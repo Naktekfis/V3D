@@ -99,7 +99,10 @@ class Client:
     def call(self, method, path, body=None, lease=None):
         with self.request(method, path, body=body, lease=lease) as response:
             if response.status == 200:
-                return json.loads(response.read(PUMP))
+                try:
+                    return json.loads(response.read(PUMP))
+                except ValueError:
+                    raise http.client.HTTPException("Truncated reply") from None
         return None
 
 
@@ -227,6 +230,7 @@ def pipeline(lease, source, output):
     command = [str(lease.args.pipeline), "--type", job["type"], "--input", str(source),
                "--out", str(output), "--preset", job["preset"]]
     lease.check()
+    deadline = elapsed() + lease.args.pipeline_seconds
     process = subprocess.Popen(
         [sys.executable, "-B", str(Path(__file__).resolve()), "--supervise", *command],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -236,6 +240,8 @@ def pipeline(lease, source, output):
     try:
         while process.poll() is None:
             lease.check()
+            if elapsed() >= deadline:
+                raise TimeoutError("Pipeline ran too long")
             lease.stopping.wait(0.1)
         lease.check()
         return process.returncode
@@ -327,12 +333,13 @@ def main():
     parser.add_argument("--heartbeat-seconds", type=float, default=30)
     parser.add_argument("--lease-seconds", type=float, default=300)
     parser.add_argument("--poll-seconds", type=float, default=5)
+    parser.add_argument("--pipeline-seconds", type=float, default=6 * 3600)
     parser.add_argument("--timeout", type=float, default=10)
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
     if not (args.url and args.fingerprint and args.token_file):
         parser.error("Server URL, certificate fingerprint and worker token file are required")
-    if (min(args.heartbeat_seconds, args.poll_seconds, args.timeout) <= 0
+    if (min(args.heartbeat_seconds, args.poll_seconds, args.timeout, args.pipeline_seconds) <= 0
             or args.lease_seconds <= args.heartbeat_seconds):
         parser.error("Invalid worker timeouts")
     os.umask(0o077)

@@ -15,6 +15,7 @@ import socket
 from socketserver import ThreadingMixIn
 import sqlite3
 import ssl
+import struct
 import threading
 import time
 
@@ -71,7 +72,7 @@ class Store:
         self.root.mkdir(mode=0o700, exist_ok=True)
         sync_dir(args.data)
         self.lock = threading.RLock()
-        self.chunk_lock = threading.Lock()
+        self.chunk_slots = threading.BoundedSemaphore(4)  # Bounds chunk memory.
         self.reserved = 0
         self.source_hashes = {}
         self.db = sqlite3.connect(args.data / "jobs.sqlite", check_same_thread=False)
@@ -130,7 +131,6 @@ class Store:
                 raise RuntimeError("Committed source is missing")
         if any(not self.folder(job).is_dir() for job in jobs.values()):
             raise RuntimeError("Committed job directory is missing")
-        self.maintain()
 
     def requeue(self, job, timestamp, code, message, outcome=None, permanent=False):
         state = "failed" if permanent or job["attempts"] >= 3 else "queued"
@@ -156,6 +156,17 @@ class Store:
             """, (timestamp - self.args.retention_seconds,)).fetchall()
             for job in terminal:
                 self.source(job).unlink(missing_ok=True)
+            abandoned = self.db.execute(
+                "SELECT * FROM jobs WHERE state='uploading' AND updated<=?",
+                (timestamp - self.args.upload_seconds,)).fetchall()
+            for job in abandoned:
+                self.remove(job)
+
+    def remove(self, job):
+        with self.db:
+            self.db.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
+        self.source_hashes.pop(job["id"], None)
+        shutil.rmtree(self.folder(job))
 
     def job(self, job_id):
         job = self.db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -372,7 +383,7 @@ class Handler(BaseHTTPRequestHandler):
         expected = self.hash_header("X-Chunk-SHA256")
         with self.store.lock:
             self.store.check_chunk(self.store.job(job_id), start, end, total, length)
-        with self.store.chunk_lock:
+        with self.store.chunk_slots:
             with self.store.lock:
                 self.store.check_chunk(self.store.job(job_id), start, end, total, length)
             chunk = bytearray(length)
@@ -404,7 +415,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_header("X-Content-SHA256", source_hash)
             self.end_headers()
-            shutil.copyfileobj(file, self.wfile, PUMP)
+            for data in iter(lambda: file.read(PUMP), b""):
+                self.wfile.write(data)
+                self.extend_deadline()
 
     def put_result(self, job_id, lease, name):
         expected = self.hash_header("X-Content-SHA256")
@@ -416,21 +429,28 @@ class Handler(BaseHTTPRequestHandler):
             length = self.length(MODEL_LIMIT[preset] if name == "model.glb" else MIB)
             if not length:
                 raise bad("Result is empty")
-            store.space(length)
+            # A full upload quota must not discard a finished reconstruction.
+            store.space(length, budget=False)
             temp = store.folder(job) / (".result-" + secrets.token_hex(16))
             file = temp.open("xb")
             store.reserved += length
         try:
             checksum = hashlib.sha256()
             remaining = length
+            header = None
             with file:
                 while remaining:
                     part = self.read(min(PUMP, remaining))
+                    header = header or part[:12]
                     file.write(part)
                     checksum.update(part)
                     remaining -= len(part)
                 if not hmac.compare_digest(checksum.hexdigest(), expected):
                     raise Error(400, "bad_hash", "Result hash does not match")
+                # The phone applies the same check and would download a bad model forever.
+                if name == "model.glb" and (
+                        length < 20 or header != struct.pack("<4sII", b"glTF", 2, length)):
+                    raise bad("Result is not a GLB 2.0 file")
                 file.flush()
                 os.fsync(file.fileno())
             with store.lock:
@@ -571,10 +591,7 @@ class Handler(BaseHTTPRequestHandler):
                     job = store.job(job_id)
                     if job["state"] == "running":
                         raise Error(409, "job_running", "Job is running")
-                    with store.db:
-                        store.db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
-                    store.source_hashes.pop(job_id, None)
-                    shutil.rmtree(store.folder(job))
+                    store.remove(job)
                     return self.reply(204)
                 result = store.object(job)
             elif action == "source":
@@ -683,6 +700,8 @@ class Server(ThreadingMixIn, HTTPServer):
             if self.store.lock.acquire(blocking=False):
                 try:
                     self.store.maintain()
+                except (OSError, sqlite3.Error):
+                    print("Maintenance failed", flush=True)
                 finally:
                     self.store.lock.release()
                 self.next_maintenance = current + min(1, self.store.args.lease_seconds / 2)
@@ -695,6 +714,7 @@ def main():
     parser.add_argument("--port", type=int, default=8443)
     parser.add_argument("--lease-seconds", type=float, default=300)
     parser.add_argument("--retention-seconds", type=float, default=48 * 3600)
+    parser.add_argument("--upload-seconds", type=float, default=7 * 24 * 3600)
     parser.add_argument("--idle-seconds", type=float, default=10)
     parser.add_argument("--request-seconds", type=float, default=900)
     parser.add_argument("--store-bytes", type=int, default=12 * (1 << 30))
@@ -702,7 +722,7 @@ def main():
     parser.add_argument("--clients", type=int, default=12)
     args = parser.parse_args()
     if (min(args.lease_seconds, args.idle_seconds, args.request_seconds,
-            args.store_bytes, args.clients) <= 0
+            args.upload_seconds, args.store_bytes, args.clients) <= 0
             or min(args.free_bytes, args.retention_seconds) < 0):
         parser.error("Invalid limits")
     os.umask(0o077)

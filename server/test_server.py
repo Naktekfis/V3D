@@ -1,6 +1,7 @@
 """Run with python3 server/test_server.py [--large]. Requires loopback TCP."""
 
 import concurrent.futures
+from contextlib import contextmanager
 import hashlib
 import http.client
 import io
@@ -9,7 +10,9 @@ import os
 from pathlib import Path
 import signal
 import socket
+import sqlite3
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,7 +21,7 @@ import time
 import unittest
 from types import SimpleNamespace
 
-from server import CHUNK, MIB, PUMP, Handler, Store
+from server import CHUNK, MIB, PUMP, Handler, Server, Store
 from setup import provision
 from worker import Client, PinError, pipeline
 
@@ -30,6 +33,7 @@ for option in ("--large", "--local"):
     if option in sys.argv:
         sys.argv.remove(option)
 
+GLB = struct.pack("<4sII", b"glTF", 2, 20) + b"testdata"
 FAKE_PIPELINE = """#!/usr/bin/env python3
 import json
 import os
@@ -54,9 +58,9 @@ if data == b"invalid":
         code="too_blurry", message="Rekam ulang dengan gerakan lebih pelan.")))
     sys.exit(2)
 print("STAGE export", flush=True)
-(out / "model.glb").write_bytes(b"glTF-test-model")
+(out / "model.glb").write_bytes(bytes.fromhex("GLB_HEX"))
 (out / "metrics.json").write_text(json.dumps(dict(scale="unknown", compromises=[])))
-"""
+""".replace("GLB_HEX", GLB.hex())
 
 CRASH_SERVER = """
 import os
@@ -190,13 +194,13 @@ class TestServer(unittest.TestCase):
         return self.req(method, f'/jobs/{job["id"]}/{action}', body,
                         token=self.worker, headers=headers)
 
-    def launch_worker(self, preset="preview", **env):
+    def launch_worker(self, preset="preview", *options, **env):
         proc = subprocess.Popen([
             PYTHON, str(HERE / "worker.py"), "--once", "--presets", preset,
             "--url", f"https://127.0.0.1:{self.port}", "--fingerprint", self.pin,
             "--token-file", str(self.token_path), "--pipeline", str(self.pipeline),
             "--work-dir", str(self.root / f"work-{preset}"),
-            "--lease-seconds", "1.5", "--heartbeat-seconds", "0.15", "--timeout", "1",
+            "--lease-seconds", "1.5", "--heartbeat-seconds", "0.15", "--timeout", "1", *options,
         ], env={**os.environ, "TEST_MARKER": str(self.marker), **env})
         self.addCleanup(self.stop_worker, proc)
         return proc
@@ -282,7 +286,8 @@ class TestServer(unittest.TestCase):
             (413, "body_too_large", source, self.phone, ranged, body + b"x"),
             (413, "body_too_large", model, self.worker, result, body + b"x"),
             (409, "stale_lease", model, self.worker, {**result, "X-Lease": "old"}, body),
-            (507, "storage_full", model, self.worker, result, body),
+            # Past the 1 MiB upload quota: only the content is refused.
+            (400, "bad_request", model, self.worker, result, body),
         ]
         for status, error, path, token, headers, payload in cases:
             with self.subTest(status=status, path=path):
@@ -340,7 +345,7 @@ class TestServer(unittest.TestCase):
         self.assertEqual({row[1]["id"] for row in claims if row[0] == 200}, {detail, preview})
         first = next(row[1] for row in claims if row[0] == 200 and row[1]["id"] == preview)
         self.assertEqual(self.req("DELETE", f"/jobs/{preview}")[0], 409)
-        self.assertEqual(self.call(first, "PUT", "results/model.glb", b"old")[0], 200)
+        self.assertEqual(self.call(first, "PUT", "results/model.glb", GLB)[0], 200)
         wait_for(lambda: self.state(preview)["state"] == "queued")
         self.assertEqual(self.call(first, "POST", "finish")[0], 409)
         second = self.claim("preview")[1]
@@ -354,6 +359,56 @@ class TestServer(unittest.TestCase):
         self.assertEqual(self.call(third, "POST", "fail", fail)[0], 200)
         self.assertEqual(self.state(preview)["state"], "failed")
         self.assertEqual(self.claim("preview")[0], 204)
+
+    def test_abandoned_upload_expires(self):
+        self.start("--upload-seconds", "0.6", "--store-bytes", "8")
+        job = self.create("abandoned", [8])[1]["id"]
+        self.assertEqual(self.create("next", [8])[0], 507)
+        wait_for(lambda: self.req("GET", f"/jobs/{job}")[0] == 404)
+        self.assertEqual(self.create("next", [8])[0], 201)
+
+    def test_slow_source_download_outlives_request_deadline(self):
+        self.start("--request-seconds", "1", "--lease-seconds", "30")
+        data = bytes(4 * CHUNK)
+        job = self.create("slow", [len(data)])[1]["id"]
+        for start in range(0, len(data), CHUNK):
+            self.chunk(job, start, data[start:start + CHUNK], len(data))
+        lease = self.claim("preview")[1]
+        client = Client(f"https://127.0.0.1:{self.port}", self.worker, self.pin, 5)
+        received = 0
+        with client.request("GET", f"/jobs/{job}/source", lease=lease["lease"]) as response:
+            for part in iter(lambda: response.read(MIB), b""):
+                received += len(part)
+                time.sleep(0.2)
+        self.assertEqual(received, len(data))
+
+    def test_maintenance_failure_keeps_serving(self):
+        def broken():
+            raise sqlite3.OperationalError("database or disk is full")
+        server = SimpleNamespace(
+            active={}, active_lock=threading.Lock(), next_maintenance=0,
+            store=SimpleNamespace(lock=threading.RLock(), maintain=broken,
+                                  args=SimpleNamespace(lease_seconds=300)))
+        Server.service_actions(server)
+        self.assertGreater(server.next_maintenance, 0)
+
+    def test_truncated_reply_is_a_network_error(self):
+        @contextmanager
+        def cut(*_, **__):
+            yield SimpleNamespace(status=200, read=lambda _: b'{"ok"')
+        client = Client("https://localhost", "token", "0" * 64, 1)
+        client.request = cut
+        with self.assertRaises(http.client.HTTPException):
+            client.call("POST", "/claim")
+
+    def test_stuck_pipeline_is_stopped(self):
+        self.start()
+        job = self.job("stuck", b"hold")
+        self.assertEqual(
+            self.launch_worker("preview", "--pipeline-seconds", "0.8").wait(timeout=8), 0)
+        self.assertFalse(Path(f"/proc/{self.marker.read_text()}").exists())
+        state = self.state(job)
+        self.assertEqual((state["state"], state["error"]), ("queued", "pipeline_error"))
 
     def test_worker_killed_and_retried(self):
         self.start()
@@ -401,7 +456,7 @@ class TestServer(unittest.TestCase):
         folder = self.data / "jobs" / photos
         wait_for(lambda: not (folder / "source").exists())
         code, data, headers = self.req("GET", f"/jobs/{photos}/model.glb")
-        self.assertEqual((code, data), (200, b"glTF-test-model"))
+        self.assertEqual((code, data), (200, GLB))
         self.assertEqual(headers["Content-Length"], str(len(data)))
         self.assertEqual(headers["ETag"], '"' + sha(data) + '"')
         self.assertEqual(self.req("DELETE", f"/jobs/{photos}")[0], 204)
@@ -412,7 +467,8 @@ class TestServer(unittest.TestCase):
         self.start()
         job = self.job("finish", b"finish")
         lease = self.claim("preview")[1]
-        self.assertEqual(self.call(lease, "PUT", "results/model.glb", b"model")[0], 200)
+        self.assertEqual(self.call(lease, "PUT", "results/model.glb", b"model")[0], 400)
+        self.assertEqual(self.call(lease, "PUT", "results/model.glb", GLB)[0], 200)
         self.assertEqual(self.call(lease, "POST", "finish")[1]["error"], "missing_results")
         self.assertEqual(self.call(lease, "PUT", "results/metrics.json", b"{}")[0], 200)
         self.assertEqual(self.call(lease, "POST", "finish")[0], 200)
@@ -448,6 +504,7 @@ def local_smoke():
         assert provision(root) == (phone, pin)
         worker = (root / "private" / "worker.token").read_text().strip()
         args = SimpleNamespace(data=root / "data", lease_seconds=300, retention_seconds=172800,
+                               upload_seconds=604800,
                                store_bytes=12 << 30, free_bytes=10 << 30, request_seconds=900)
         store = Store(args)
         hashes = {role: sha(token.encode()) for role, token in
@@ -499,19 +556,19 @@ def local_smoke():
         lease = {"X-Lease": claim["lease"]}
         code, data, headers = request("GET", path + "/source", worker, **lease)
         assert code == 200 and data == b"test" and source_sha.encode() in headers
-        for name, data in (("model.glb", b"glTF-test-model"), ("metrics.json", b"{}")):
+        for name, data in (("model.glb", GLB), ("metrics.json", b"{}")):
             assert request("PUT", path + "/results/" + name, worker, data,
                            **lease, **{"X-Content-SHA256": sha(data)})[0] == 200
         for _ in range(2):
             assert request("POST", path + "/finish", worker, **lease)[0] == 200
-        assert request("GET", path + "/model.glb")[1] == b"glTF-test-model"
+        assert request("GET", path + "/model.glb")[1] == GLB
         assert request("DELETE", path)[0] == 204
         print("Local HTTP handler smoke OK")
         fake = root / "pipeline"
         fake.write_text("#!/bin/sh\nprintf '%s\\n' 'STAGE frames'\nexit 2\n")
         fake.chmod(0o700)
         worker_lease = SimpleNamespace(job=dict(type="video", preset="preview"),
-                                       args=SimpleNamespace(pipeline=fake), check=lambda: None,
+                                       args=SimpleNamespace(pipeline=fake, pipeline_seconds=60), check=lambda: None,
                                        stopping=threading.Event(), changed=threading.Event())
         assert pipeline(worker_lease, root / "video.mp4", root / "output") == 2
         assert worker_lease.stage == "frames"

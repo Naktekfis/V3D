@@ -37,6 +37,7 @@ FEW_MASKS = "{} dari {} bingkai diabaikan karena garis tepi bendanya tidak cocok
 class Settings:
     frames: int
     views: int
+    mat_views: int
     edge: int
     features: int
     resolution: int
@@ -67,10 +68,13 @@ def cores():
 
 def configure(preset):
     threads = min(4, cores())
-    if preset == "preview":
-        options = Settings(90, 36, 1080, 4000, 160, 3000, 1024, 4 << 20, threads)
+    if preset == "fast":
+        # Keeps all 90 frames and the full pair search: less of either lost a side of the object in quick turns.
+        options = Settings(90, 20, 45, 720, 1200, 112, 1500, 1024, 4 << 20, threads)
+    elif preset == "preview":
+        options = Settings(90, 36, 90, 1080, 4000, 160, 3000, 1024, 4 << 20, threads)
     else:
-        options = Settings(130, 64, 1440, 6000, 256, 12_000, 2048, 10 << 20, threads)
+        options = Settings(130, 64, 130, 1440, 6000, 256, 12_000, 2048, 10 << 20, threads)
     os.environ["OMP_NUM_THREADS"] = str(threads)
     cv2.setNumThreads(threads)
     return options
@@ -173,7 +177,7 @@ def reconstruct_capture(kind, source, preset, work):
         segment = Segmenter(settings.threads)
         centre, radius, rough = locate(everything, images, segment, centre)
         # Flat sides only come out at true size when some photo looks along them, so measure with every photo.
-        limit = settings.frames if mat else settings.views
+        limit = settings.mat_views if mat else settings.views
         views = everything.subset(pick_views(everything, images, centre, radius, limit))
         masks = segment_views(views, images, segment, rough)
         segment.close()
@@ -221,7 +225,7 @@ def main():
     parser.add_argument("--type", choices=("video", "photos"), required=True)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--preset", choices=("preview", "detail"), required=True)
+    parser.add_argument("--preset", choices=("fast", "preview", "detail"), required=True)
     options = parser.parse_args()
     output = options.out.resolve()
     output.mkdir(parents=True, exist_ok=True)

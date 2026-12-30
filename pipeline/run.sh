@@ -44,7 +44,7 @@ internal_error() {
 }
 
 if (( invalid )) || [[ $capture_type != video && $capture_type != photos ]] ||
-    [[ $preset != preview && $preset != detail ]]; then
+    [[ $preset != fast && $preset != preview && $preset != detail ]]; then
     internal_error
 fi
 

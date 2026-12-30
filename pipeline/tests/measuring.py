@@ -68,7 +68,7 @@ def phone(i, count, centre, height):
 def render(work, name, settings, height, parts):
     width, tall = round(settings.edge * 9 / 16), settings.edge
     size = width, tall
-    camera = np.array([[810., 0, (width - 1) / 2], [0, 810., (tall - 1) / 2], [0, 0, 1]])
+    camera = np.array([[0.75 * tall, 0, (width - 1) / 2], [0, 0.75 * tall, (tall - 1) / 2], [0, 0, 1]])
     page = cv2.GaussianBlur(sheet(name), (0, 0), 1.2)
     centre = np.asarray(page_of(name)) * (0.5, -0.5)
     pixels = np.stack(np.meshgrid(np.arange(width), np.arange(tall)), -1).reshape(-1, 1, 2).astype(np.float32)
@@ -150,8 +150,8 @@ def ideal_convex_hull(sides, count, box):
     return np.asarray(size_mm(vertices)), ConvexHull(vertices).volume / 1000
 
 
-def test_object(name, obj):
-    settings = configure("preview")
+def test_object(preset, name, obj):
+    settings = configure(preset)
     cv2.setNumThreads(1)
     sides, truth, parts = OBJECTS[obj]
     with tempfile.TemporaryDirectory(prefix="vt3d-measuring-") as scratch:
@@ -176,16 +176,17 @@ def test_object(name, obj):
     limits = np.maximum(0.05 * np.asarray(sides), 3)
     ceiling = np.maximum(ideal, sides) + limits
     for label, (measured, volume) in zip(("clean", "two bad masks"), shapes):
-        print(f"{name} {obj}, {label}: {measured.tolist()} mm, {volume:.1f} mL ({100 * (volume / truth - 1):+.1f}%), "
+        print(f"{preset} {name} {obj}, {label}: {measured.tolist()} mm, {volume:.1f} mL ({100 * (volume / truth - 1):+.1f}%), "
               f"ideal {ideal.tolist()} mm / {ideal_volume:.1f} mL", flush=True)
         assert ((measured >= sides - limits) & (measured <= ceiling)).all(), (measured, sides, ideal)
         assert abs(volume - truth) <= 0.1 * truth, (volume, truth)
 
 
 if __name__ == "__main__":
-    cases = [(name, obj) for name in MATS for obj in sys.argv[1:] or OBJECTS]
+    cases = [(preset, name, obj) for preset, names in (("preview", MATS), ("fast", MATS[1:]))
+             for name in names for obj in sys.argv[1:] or OBJECTS]
     with ProcessPoolExecutor(max_workers=min(6, len(cases))) as workers:
-        futures = [workers.submit(test_object, name, obj) for name, obj in cases]
+        futures = [workers.submit(test_object, *case) for case in cases]
         for future in futures:
             future.result()
     print("ok")

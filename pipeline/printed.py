@@ -5,6 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 import cv2
 import numpy as np
 
+from geometry import grid_points
+
 from art import DENSITY, INKS, art_files, rgb
 from make_mat import FAMILY, MATS, page_of
 
@@ -240,17 +242,58 @@ def lighting(photo, drawn, inside):
     return np.maximum(terms(u / width - 0.5, v / height - 0.5) @ np.float32(fit), 0.05)
 
 
-def trust_print(masks, views, folder, target):
+def locate_on_print(views, folder, aim):
+    """Crop around regions that cover the print consistently above the mat."""
+    matches = []
+    for i in np.unique(np.linspace(0, len(views.names) - 1, 8).astype(int)):
+        known = cv2.imread(str((folder / views.names[i]).with_suffix(".png")), cv2.IMREAD_GRAYSCALE)
+        if known is None:
+            continue
+        height, width = known.shape
+        _, _, stats, centroids = cv2.connectedComponentsWithStats(np.uint8(known == OBJECT))
+        x, y, w, h, area = stats.T
+        keep = np.flatnonzero((x > 0) & (y > 0) & (x + w < width) & (y + h < height)
+                              & (area > 0.002 * known.size))
+        if not len(keep):
+            continue
+        target, _ = views.project(i, aim[None].astype(np.float32))
+        distance = np.linalg.norm(centroids[keep] - target[0], axis=1)
+        best = keep[np.argmax(area[keep] / (1 + (distance / (0.12 * max(width, height))) ** 2))]
+        low = stats[best, :2]
+        span = stats[best, 2:4]
+        matches.append((i, low - 0.1 * span, low + 1.1 * span))
+    if len(matches) < 5:
+        return None
+    low, high = views.points.min(axis=0), views.points.max(axis=0)
+    step = min((high - low)[:2]) / 48
+    high[2] = max((high - low)[:2])
+    points = grid_points(np.eye(3), np.zeros(3), low, np.ceil((high - low) / step).astype(int) + 1, step)
+    count = np.zeros(len(points), np.uint8)
+    for i, lower, upper in matches:
+        pixel, depth = views.project(i, points)
+        count += (depth > 0) & ((pixel >= lower) & (pixel <= upper)).all(axis=1)
+    rough = points[count >= 0.8 * len(matches)]
+    if len(rough) < 20:
+        return None
+    centre = (rough.min(axis=0) + rough.max(axis=0)) / 2
+    return centre, float(np.linalg.norm(rough - centre, axis=1).max()), rough
+
+
+def trust_print(masks, views, folder, target, *, tight=False):
     """Correct masks where the comparison is sure: drop the print, add what covers it."""
     result = []
     for mask, name, matrix, eye in zip(masks, views.names, views.matrices, views.eyes):
         labels = cv2.imread(str((folder / name).with_suffix(".png")), cv2.IMREAD_GRAYSCALE)
         cell = patch(matrix, eye, target)
         mask = np.where(labels == PRINT, 0, mask).astype(np.uint8)
-        near = cv2.dilate(np.uint8(mask > 127), np.ones((odd(1.5 * cell),) * 2)) > 0
-        _, pieces = cv2.connectedComponents(np.uint8(labels == OBJECT))
-        touching = np.unique(pieces[near & (pieces > 0)])
-        mask[np.isin(pieces, touching[touching > 0])] = 255
+        if tight:
+            # A foreground region on the paper can touch the object without belonging to it.
+            mask[(mask >= 64) & (labels == OBJECT)] = 255
+        else:
+            near = cv2.dilate(np.uint8(mask > 127), np.ones((odd(1.5 * cell),) * 2)) > 0
+            _, pieces = cv2.connectedComponents(np.uint8(labels == OBJECT))
+            touching = np.unique(pieces[near & (pieces > 0)])
+            mask[np.isin(pieces, touching[touching > 0])] = 255
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((odd(0.8 * cell),) * 2, np.uint8))
         count, pieces, stats, _ = cv2.connectedComponentsWithStats(np.uint8(mask > 127))
         if count > 1:

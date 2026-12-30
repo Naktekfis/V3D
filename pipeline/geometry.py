@@ -423,15 +423,107 @@ def build_mesh(vertices, faces, step, triangles):
     return reduced, small
 
 
+def draw_silhouette(pixel, faces, shape):
+    drawn = np.zeros(shape, np.uint8)
+    for corners in np.round(pixel[faces] * 16).astype(np.int32):
+        cv2.fillConvexPoly(drawn, corners, 255, shift=4)
+    return drawn
+
+
+def section_outline(vertices, faces, level):
+    a = vertices[faces.ravel()]
+    b = vertices[faces[:, [1, 2, 0]].ravel()]
+    crossed = (a[:, 2] < level) != (b[:, 2] < level)
+    a, b = a[crossed], b[crossed]
+    part = (level - a[:, 2]) / (b[:, 2] - a[:, 2])
+    return cv2.convexHull(np.float32(a[:, :2] + part[:, None] * (b - a)[:, :2]))
+
+
+def trim_hidden(views, masks, frame, vertices, faces, step):
+    """Remove redundant extremes of the hull while keeping the visible outline."""
+    axes, origin = frame
+    world = (vertices @ axes.T + origin).astype(np.float32)
+    checks = []
+    sample = np.unique(np.linspace(0, len(masks) - 1, 20).astype(int))
+    for i in sample:
+        pixel, _ = views.project(i, world)
+        x, y, width, height = cv2.boundingRect(pixel)
+        x1 = min(masks[i].shape[1], x + width + 2)
+        y1 = min(masks[i].shape[0], y + height + 2)
+        x, y = max(0, x - 2), max(0, y - 2)
+        wanted = masks[i][y:y1, x:x1] > 127
+        if not wanted.any() or (y == 0 and wanted[0].any()):
+            continue
+        offset = np.float32([x, y])
+        drawn = draw_silhouette(pixel - offset, faces, wanted.shape) > 0
+        covered = drawn & wanted
+        if covered.sum() < 0.9 * (drawn | wanted).sum():
+            continue
+        top = np.flatnonzero(covered.any(axis=1))[0]
+        checks.append((i, offset, covered, top, max(1, 0.001 * covered.sum())))
+    if len(checks) < max(8, 0.6 * len(sample)):
+        return vertices
+
+    def fits(candidate):
+        world = (candidate @ axes.T + origin).astype(np.float32)
+        failed = 0
+        for i, offset, covered, top, limit in checks:
+            pixel, _ = views.project(i, world)
+            drawn = draw_silhouette(pixel - offset, faces, covered.shape) > 0
+            if (covered & ~drawn).sum() > limit or not (covered & drawn)[:top + 2].any():
+                failed += 1
+                if failed > len(checks) // 5:
+                    return False
+        return True
+
+    def clip(points, normal, minimum):
+        along = points @ normal
+        high = along.max()
+
+        def at(level):
+            return points - np.maximum(0, along - level)[:, None] * normal
+
+        if not fits(at(high - minimum)):
+            return points
+        low, high = along.mean(), high - minimum
+        while high - low > 0.5 * step:
+            middle = (low + high) / 2
+            if fits(at(middle)):
+                high = middle
+            else:
+                low = middle
+        return at(high)
+
+    roof = clip(vertices, np.array([0, 0, 1]), 2 * step)
+    if roof is not vertices:
+        height = roof[:, 2].max()
+        # A hidden apex can be rounded, so check wall taper away from the edge of the cut.
+        span = height - vertices[:, 2].min()
+        lower, upper = (cv2.contourArea(section_outline(vertices, faces, height - part * span))
+                        for part in (0.20, 0.10))
+        radius_loss = (np.sqrt(lower) - np.sqrt(upper)) / np.sqrt(np.pi)
+        if radius_loss <= 0.1 * span * np.tan(np.radians(15)):
+            vertices = roof
+    # A caliper direction describes a plane only where the hull has a broad, straight side.
+    angle = np.radians(cv2.minAreaRect(vertices[:, :2].astype(np.float32))[2])
+    right = np.array([np.cos(angle), np.sin(angle), 0])
+    ahead = np.array([-right[1], right[0], 0])
+    section = section_outline(vertices, faces, (vertices[:, 2].max() + vertices[:, 2].min()) / 2)[:, 0]
+    for normal in (right, -right, ahead, -ahead):
+        depth = section @ normal[:2]
+        across = section @ [-normal[1], normal[0]]
+        if np.ptp(across[depth >= depth.max() - step]) >= 0.5 * np.ptp(across):
+            vertices = clip(vertices, normal, 0.5 * step)
+    return vertices
+
+
 def silhouette_scores(views, masks, frame, vertices, faces, warnings):
     axes, origin = frame
     world = (vertices @ axes.T + origin).astype(np.float32)
     scores, lost = [], []
     for i, mask in enumerate(masks):
         pixel, _ = views.project(i, world)
-        drawn = np.zeros_like(mask)
-        for corners in np.round(pixel[faces] * 16).astype(np.int32):
-            cv2.fillConvexPoly(drawn, corners, 255, shift=4)
+        drawn = draw_silhouette(pixel, faces, mask.shape)
         wanted = mask > 127
         scores.append(np.sum(wanted & (drawn > 0)) / max(1, np.sum(wanted | (drawn > 0))))
         margin = max(3, round(0.01 * max(mask.shape))) | 1

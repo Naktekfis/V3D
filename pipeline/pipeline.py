@@ -22,16 +22,18 @@ import numpy as np
 from capture import describe, pick_views
 from export import export_model
 from frames import BAD_PHOTOS, BAD_VIDEO, CaptureError, VideoQuality, select_frames
-from geometry import build_mesh, carve, estimate_orbit, signed_volume, silhouette_scores, support_plane
+from geometry import build_mesh, carve, estimate_orbit, signed_volume, silhouette_scores, support_plane, trim_hidden
 from masks import Segmenter, locate, segment_views
 from mat import UP, mat_poses
-from printed import trust_print
+from printed import locate_on_print, trust_print
 from poses import solve_poses
 from texture import bake
 
 FEW_POSES = "Hanya {} dari {} bingkai yang posisinya terbaca, jadi bentuk bisa kurang tepat."
 ARC_WARNING = "Bingkai pembentuk model hanya mencakup sekitar {:.0f} derajat. Sisi yang tidak terekam hanya perkiraan."
 FEW_MASKS = "{} dari {} bingkai diabaikan karena garis tepi bendanya tidak cocok dengan yang lain."
+UNCLEAR_SIZE = "Ukuran tidak ditampilkan karena garis tepi benda belum jelas. Rekam ulang dengan latar yang lebih kontras."
+MEASURABLE_IOU = 0.90
 
 
 @dataclass
@@ -162,6 +164,8 @@ def carve_shape(views, masks, centre, up, radius, settings, mat, warnings):
     if len(used) < len(masks):
         warnings.append(FEW_MASKS.format(len(masks) - len(used), len(masks)))
     vertices, faces = build_mesh(vertices, faces, step, settings.triangles)
+    if mat:
+        vertices = trim_hidden(views.subset(used), [masks[i] for i in used], frame, vertices, faces, step)
     return vertices, faces, frame, used
 
 
@@ -180,17 +184,24 @@ def reconstruct_capture(kind, source, preset, work):
         if registered < 0.8 * count:
             warnings.append(FEW_POSES.format(registered, count))
     with metrics.stage("masks"):
+        known = work / "known"
+        print_crop = None
         segment = Segmenter(settings.threads)
         try:
+            aim = centre
             centre, radius, rough = locate(everything, images, segment, centre)
+            if mat and centre[2] <= 0 and known.is_dir():
+                print_crop = locate_on_print(everything, known, aim)
+                if print_crop is not None:
+                    centre, radius, rough = print_crop
             # Flat sides only come out at true size when some photo looks along them, so measure with every photo.
             limit = settings.mat_views if mat else settings.views
             views = everything.subset(pick_views(everything, images, centre, radius, limit))
             masks = segment_views(views, images, segment, rough)
         finally:
             segment.close()
-        if (work / "known").is_dir():
-            masks = trust_print(masks, views, work / "known", centre)
+        if known.is_dir():
+            masks = trust_print(masks, views, known, centre, tight=print_crop is not None)
         if len(views.names) < registered:
             compromises.append(f"Bentuk dan tekstur memakai {len(views.names)} bingkai terbaik dari berbagai sudut.")
     with metrics.stage("mesh"):
@@ -199,6 +210,9 @@ def reconstruct_capture(kind, source, preset, work):
         scores = silhouette_scores(views.subset(used), [masks[i] for i in used], frame, vertices, faces,
                                    [] if mat else warnings)
         iou = float(np.median(scores))
+        measured = bool(mat) and iou >= MEASURABLE_IOU
+        if mat and not measured:
+            warnings.append(UNCLEAR_SIZE)
     with metrics.stage("texture"):
         atlas, uv, textured = bake(views, images, masks, used, frame, vertices, faces, settings.atlas)
         compromises.append(f"Model disederhanakan menjadi {len(faces)} segitiga dengan tekstur {settings.atlas} piksel.")
@@ -219,8 +233,8 @@ def reconstruct_capture(kind, source, preset, work):
         "seconds": metrics.seconds, "peak_rss_mb": round(metrics.peak / (1 << 20), 1),
         "stage_peak_rss_mb": metrics.stage_rss, "stage_work_bytes": metrics.stage_disk,
         "poses": {"method": "mat" if mat else "features", "mat": mat},
-        "scale": "millimetres" if mat else "unknown", "size_mm": size_mm(vertices) if mat else None,
-        "volume_ml": volume_ml(vertices, faces) if mat else None,
+        "scale": "millimetres" if mat else "unknown", "size_mm": size_mm(vertices) if measured else None,
+        "volume_ml": volume_ml(vertices, faces) if measured else None,
         "warnings": warnings, "compromises": compromises,
     }
 

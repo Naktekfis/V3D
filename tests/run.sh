@@ -7,7 +7,7 @@ set -u
 cd "$(dirname "$0")/.."
 python=${PYTHON:-.venv/bin/python}
 export JAVA_HOME=${JAVA_HOME:-$HOME/jdk17} ANDROID_HOME=${ANDROID_HOME:-$HOME/android-sdk}
-logs=data/test-logs/$(date +%Y%m%d-%H%M%S)
+logs=${V3D_TEST_LOGS:-data/test-logs}/$(date +%Y%m%d-%H%M%S)
 mkdir -p "$logs"
 names=() pids=()
 
@@ -30,6 +30,7 @@ for part in "${@:-all}"; do
         done
         start tracking "$python" pipeline/tests/tracking.py
         start measuring "$python" pipeline/tests/measuring.py
+        start mat-reconstruction "$python" pipeline/tests/mat_reconstruction.py
         start segmenter "$python" pipeline/tests/segmenter.py
         start nvdec "$python" pipeline/tests/nvdec.py
         start parallel "$python" pipeline/tests/parallel.py

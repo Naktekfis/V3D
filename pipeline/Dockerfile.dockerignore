@@ -1,0 +1,8 @@
+**
+!pipeline/
+!pipeline/pipeline.py
+!pipeline/frames.py
+!pipeline/geometry.py
+!pipeline/export.py
+!data/
+!data/OpenMVS_Ubuntu_x64.zip

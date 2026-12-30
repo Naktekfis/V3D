@@ -1,4 +1,4 @@
-# Rencana induk abadi3d
+# Rencana induk Vt3D (Video to 3D)
 
 Tujuan: aplikasi HP yang jadi dan bisa dipakai dari awal sampai akhir. Rekam benda, beri nama, model 3D-nya muncul di HP. Aturan teknis ada di `KONTRAK.md`.
 
@@ -6,7 +6,7 @@ Tujuan: aplikasi HP yang jadi dan bisa dipakai dari awal sampai akhir. Rekam ben
 1. Buka aplikasi, tekan Rekam, kelilingi benda dua kali pada dua ketinggian.
 2. Beri nama, pilih Cepat atau Detail, simpan. Boleh langsung ditinggal.
 3. Aplikasi mengunggah sendiri: di rumah lewat LAN, di luar lewat VPN Tailscale. Bawaannya hanya lewat WiFi; data seluler harus diizinkan di Pengaturan karena satu rekaman bisa ratusan MB.
-4. Server di Jetson menyimpan dan mengantre. Cepat dikerjakan Jetson, Detail dikerjakan laptop saat menyala.
+4. Server di Jetson menyimpan dan mengantre. Cepat dan Detail sama-sama dikerjakan Jetson. Laptop hanya cadangan yang bisa dinyalakan manual.
 5. Notifikasi "Siap". Model diunduh, bisa diputar tanpa internet dan dibagikan.
 
 ## Alur sistem
@@ -15,7 +15,7 @@ flowchart LR
   A[APK di HP] -->|LAN atau Tailscale, HTTPS 8443| S[Server di Jetson]
   S --> Q[(Antrean + berkas)]
   Q -->|Cepat| WJ[Worker Jetson]
-  Q -->|Detail| WL[Worker laptop]
+  Q -->|Detail| WJ
   WJ --> P[Pipeline yang sama di Docker]
   WL --> P
   P -->|GLB + metrik| S --> A
@@ -27,7 +27,7 @@ flowchart LR
 | 0 Rencana | Tiap bagian menulis rencana, membaca dokumentasi resmi, menandai asumsi | `.laporan/<bagian>-rencana.md` ada dan tidak bertentangan dengan kontrak |
 | 1 Bagian | Pipeline, server, APK, uji Jetson; masing-masing teruji sendiri | Uji di lingkungan yang sesuai, ada perintah dan angka |
 | 2 Penelaahan | Agen lain mencari cacat di keamanan, kehilangan data, dan hasil 3D | Temuan tinggi sudah diperbaiki dan diuji ulang |
-| 3 Pasang | Server dan worker di Jetson, worker di laptop | 8080 lama tetap sehat, layanan hidup lagi setelah restart container |
+| 3 Pasang | Server dan worker di Jetson | 8080 lama tetap sehat, layanan hidup lagi setelah restart container |
 | 4 Ujung ke ujung | APK di emulator ke server Jetson asli, dua preset | Model dari video nyata terbuka di aplikasi |
 | 5 VPN | Tailscale di container Jetson | Perlu login pengguna sekali di Jetson dan HP |
 | 6 HP asli | Pengguna memasang APK di A14 | QC pengguna |

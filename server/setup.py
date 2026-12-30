@@ -1,4 +1,4 @@
-"""Provision HTTPS credentials and print Android local.properties entries."""
+"""Provision HTTPS credentials and print the owner's Android local.properties entries."""
 
 import argparse
 import fcntl
@@ -86,7 +86,8 @@ def origin(value):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     epilog="Use invite.py to grant access to other phones.")
     parser.add_argument("--directory", type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument("--url", type=origin, required=True)
     parser.add_argument("--vpn-url", type=origin)

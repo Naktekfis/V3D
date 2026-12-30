@@ -27,6 +27,15 @@ RESULTS = {"model.glb", "metrics.json"}
 MODEL_LIMIT = {"preview": 4 * MIB, "detail": 10 * MIB}
 PUMP = 64 * 1024
 DRAIN = 16 * MIB
+OWNER = "owner"
+DAY = 24 * 3600
+GUEST_UNFINISHED = 2
+GUEST_DAILY = 10
+INVITE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+INVITE_LENGTH = 12
+INVITE_SECONDS = 7 * DAY
+REDEEM_BURST = 20
+REDEEM_INTERVAL = 3
 
 
 def digest(value):
@@ -63,6 +72,10 @@ def no_space():
     return Error(507, "storage_full", "Storage quota or free-space limit reached")
 
 
+def unauthorized():
+    return Error(401, "unauthorized", "Valid bearer token required")
+
+
 class Store:
     def __init__(self, args):
         self.args = args
@@ -75,22 +88,86 @@ class Store:
         self.chunk_slots = threading.BoundedSemaphore(4)  # Bounds chunk memory.
         self.reserved = 0
         self.source_hashes = {}
+        self.redeem_lock = threading.Lock()
+        self.redeem_budget = REDEEM_BURST
+        self.redeem_updated = time.monotonic()
         self.db = sqlite3.connect(args.data / "jobs.sqlite", check_same_thread=False)
         self.db.row_factory = sqlite3.Row
-        self.db.executescript("""
-            PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=FULL;
-            CREATE TABLE IF NOT EXISTS jobs (
-                id TEXT PRIMARY KEY, key TEXT UNIQUE NOT NULL,
-                request TEXT NOT NULL, state TEXT NOT NULL,
-                bytes INTEGER NOT NULL, offset INTEGER NOT NULL DEFAULT 0, sha256 TEXT,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                lease TEXT, expires REAL, stage TEXT, outcome TEXT,
-                error TEXT, message TEXT, created REAL NOT NULL, updated REAL NOT NULL
-            );
-        """)
+        with self.db:
+            self.db.executescript("""
+                PRAGMA journal_mode=WAL;
+                PRAGMA synchronous=FULL;
+                BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS phones (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, invite_hash TEXT UNIQUE,
+                    expires REAL NOT NULL, token_hash TEXT UNIQUE, revoked INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS guest_creations (
+                    phone TEXT NOT NULL, created REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS guest_creations_phone ON guest_creations(phone, created);
+            """)
+            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(jobs)")}
+            legacy = columns and "phone" not in columns
+            if legacy:
+                self.db.execute("ALTER TABLE jobs RENAME TO legacy_jobs")
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY, key TEXT NOT NULL,
+                    request TEXT NOT NULL, state TEXT NOT NULL,
+                    bytes INTEGER NOT NULL, offset INTEGER NOT NULL DEFAULT 0, sha256 TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    lease TEXT, expires REAL, stage TEXT, outcome TEXT,
+                    error TEXT, message TEXT, created REAL NOT NULL, updated REAL NOT NULL,
+                    phone TEXT NOT NULL, UNIQUE(phone, key)
+                )
+            """)
+            if legacy:
+                self.db.execute("INSERT INTO jobs SELECT *, ? FROM legacy_jobs", (OWNER,))
+                self.db.execute("DROP TABLE legacy_jobs")
+            self.db.execute("CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(state, created, id)")
         sync_dir(args.data)
         self.recover()
+
+    def take_redeem_slot(self):
+        with self.redeem_lock:
+            timestamp = time.monotonic()
+            self.redeem_budget = min(REDEEM_BURST, self.redeem_budget
+                                     + (timestamp - self.redeem_updated) / REDEEM_INTERVAL)
+            self.redeem_updated = timestamp
+            if self.redeem_budget < 1:
+                raise Error(429, "rate_limited", "Too many redemption attempts")
+            self.redeem_budget -= 1
+
+    def redeem(self, code):
+        invalid = Error(400, "invalid_code", "Invalid invitation code")
+        if not isinstance(code, str) or not code.isascii():
+            raise invalid
+        code = code.strip().upper().replace("-", "").replace(" ", "")
+        if len(code) != INVITE_LENGTH or any(c not in INVITE_ALPHABET for c in code):
+            raise invalid
+        token = secrets.token_urlsafe(32)
+        with self.lock, self.db:
+            changed = self.db.execute("""
+                UPDATE phones SET invite_hash=NULL, token_hash=?
+                WHERE invite_hash=? AND expires>? AND revoked=0
+            """, (digest(token.encode()), digest(code.encode()), now())).rowcount
+            if not changed:
+                raise invalid
+        return token
+
+    def guest(self, token_hash):
+        with self.lock:
+            row = self.db.execute("SELECT id FROM phones WHERE token_hash=?",
+                                  (token_hash,)).fetchone()
+        if row is None:
+            raise unauthorized()
+        return row["id"]
+
+    def check_phone(self, phone):
+        if phone != OWNER and not self.db.execute(
+                "SELECT 1 FROM phones WHERE id=? AND token_hash IS NOT NULL", (phone,)).fetchone():
+            raise unauthorized()
 
     def folder(self, job):
         return self.root / job["id"]
@@ -157,7 +234,8 @@ class Store:
             for job in terminal:
                 self.source(job).unlink(missing_ok=True)
             abandoned = self.db.execute(
-                "SELECT * FROM jobs WHERE state='uploading' AND updated<=?",
+                """SELECT * FROM jobs WHERE state='uploading' AND updated<=?
+                    AND NOT EXISTS (SELECT 1 FROM phones WHERE id=jobs.phone AND revoked=1)""",
                 (timestamp - self.args.upload_seconds,)).fetchall()
             for job in abandoned:
                 self.remove(job)
@@ -168,9 +246,9 @@ class Store:
         self.source_hashes.pop(job["id"], None)
         shutil.rmtree(self.folder(job))
 
-    def job(self, job_id):
+    def job(self, job_id, phone=OWNER):
         job = self.db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-        if job is None:
+        if job is None or (phone != OWNER and job["phone"] != phone):
             raise Error(404, "not_found", "Job not found")
         return job
 
@@ -193,6 +271,11 @@ class Store:
         result["metrics"] = (json.loads(self.result(job, "metrics.json").read_bytes(),
                                         parse_constant=lambda _: None)
                              if job["state"] == "ready" else None)
+        if job["state"] == "queued":
+            result["ahead"] = self.db.execute("""
+                SELECT (SELECT COUNT(*) FROM jobs WHERE state='running')
+                     + (SELECT COUNT(*) FROM jobs WHERE state='queued' AND (created,id)<(?,?))
+            """, (job["created"], job["id"])).fetchone()[0]
         return result
 
     def space(self, extra, budget=True):
@@ -214,7 +297,7 @@ class Store:
         if total + projected > self.args.store_bytes:
             raise no_space()
 
-    def create(self, body):
+    def create(self, body, phone=OWNER):
         if set(body) != {"key", "name", "type", "preset", "sizes"}:
             raise bad("Expected key, name, type, preset and sizes")
         key, name, kind, preset, sizes = (body[k] for k in
@@ -232,22 +315,39 @@ class Store:
             raise Error(413, "job_too_large", "Job exceeds size or photo limit")
         request = json.dumps(body, sort_keys=True)
         with self.lock:
-            job = self.db.execute("SELECT * FROM jobs WHERE key=?", (key,)).fetchone()
+            self.check_phone(phone)
+            job = self.db.execute("SELECT * FROM jobs WHERE phone=? AND key=?",
+                                  (phone, key)).fetchone()
             if job:
                 if job["request"] != request:
                     raise Error(409, "key_conflict", "Key belongs to a different request")
                 return 200, dict(id=job["id"], offset=job["offset"], chunk_bytes=CHUNK)
+            timestamp = now()
+            if phone != OWNER:
+                daily = self.db.execute("""
+                    SELECT COUNT(*) FROM guest_creations WHERE phone=? AND created>?
+                """, (phone, timestamp - DAY)).fetchone()[0]
+                if daily >= GUEST_DAILY:
+                    raise Error(429, "daily_limit", "Daily job limit reached")
+                unfinished = self.db.execute("""
+                    SELECT COUNT(*) FROM jobs WHERE phone=? AND state IN ('uploading','queued','running')
+                """, (phone,)).fetchone()[0]
+                if unfinished >= GUEST_UNFINISHED:
+                    raise Error(429, "unfinished_limit", "Unfinished job limit reached")
             self.space(total)
             job_id = secrets.token_hex(16)
             folder = self.root / job_id
             folder.mkdir(mode=0o700)
             sync_dir(self.root)
-            timestamp = now()
             with self.db:
                 self.db.execute("""
-                    INSERT INTO jobs(id,key,request,state,bytes,created,updated)
-                    VALUES(?,?,?,'uploading',?,?,?)
-                """, (job_id, key, request, total, timestamp, timestamp))
+                    INSERT INTO jobs(id,key,request,state,bytes,created,updated,phone)
+                    VALUES(?,?,?,'uploading',?,?,?,?)
+                """, (job_id, key, request, total, timestamp, timestamp, phone))
+                if phone != OWNER:
+                    self.db.execute("DELETE FROM guest_creations WHERE phone=? AND created<=?",
+                                    (phone, timestamp - DAY))
+                    self.db.execute("INSERT INTO guest_creations VALUES(?,?)", (phone, timestamp))
             return 201, dict(id=job_id, offset=0, chunk_bytes=CHUNK)
 
     def claim(self, body):
@@ -331,11 +431,14 @@ class Handler(BaseHTTPRequestHandler):
         return self.server.store
 
     def reply(self, status, body=None):
-        if body is not None:
-            body = json.dumps(body, separators=(",", ":")).encode()
         self.send_response(status)
         self.send_header("Connection", "close")
+        if getattr(self, "path", None) == "/v1/redeem":
+            self.send_header("Cache-Control", "no-store")
+            if status == 429:
+                self.send_header("Retry-After", str(REDEEM_INTERVAL))
         if body is not None:
+            body = json.dumps(body, separators=(",", ":")).encode()
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -358,9 +461,9 @@ class Handler(BaseHTTPRequestHandler):
             raise bad("Incomplete request body")
         return data
 
-    def json(self):
+    def json(self, limit=16 * 1024):
         try:
-            body = json.loads(self.read(self.length(16 * 1024)))
+            body = json.loads(self.read(self.length(limit)))
         except (ValueError, RecursionError):
             raise bad("Invalid JSON") from None
         if not isinstance(body, dict):
@@ -373,7 +476,7 @@ class Handler(BaseHTTPRequestHandler):
             raise bad(f"Invalid {name}")
         return value
 
-    def upload(self, job_id):
+    def upload(self, job_id, phone):
         match = re.fullmatch(r"bytes ([0-9]{1,12})-([0-9]{1,12})/([0-9]{1,12})",
                              self.headers.get("Content-Range", ""))
         if not match:
@@ -382,17 +485,19 @@ class Handler(BaseHTTPRequestHandler):
         length = self.length(CHUNK)
         expected = self.hash_header("X-Chunk-SHA256")
         with self.store.lock:
-            self.store.check_chunk(self.store.job(job_id), start, end, total, length)
+            self.store.check_chunk(self.store.job(job_id, phone), start, end, total, length)
         with self.store.chunk_slots:
             with self.store.lock:
-                self.store.check_chunk(self.store.job(job_id), start, end, total, length)
+                self.store.check_phone(phone)
+                self.store.check_chunk(self.store.job(job_id, phone), start, end, total, length)
             chunk = bytearray(length)
             if self.rfile.readinto(chunk) != length:
                 raise bad("Incomplete request body")
             if not hmac.compare_digest(digest(chunk), expected):
                 raise Error(400, "bad_hash", "Chunk hash does not match")
             with self.store.lock:
-                job = self.store.job(job_id)
+                self.store.check_phone(phone)
+                job = self.store.job(job_id, phone)
                 self.store.check_chunk(job, start, end, total, length)
                 offset = self.store.append(job, chunk)
         self.reply(200, dict(offset=offset))
@@ -508,11 +613,15 @@ class Handler(BaseHTTPRequestHandler):
                     store.requeue(job, timestamp, code, message, "fail", permanent)
         self.reply(200, dict(ok=True))
 
-    def list_jobs(self):
+    def list_jobs(self, phone):
         store = self.store
         with store.lock:
-            ids = [row[0] for row in store.db.execute(
-                "SELECT id FROM jobs ORDER BY created DESC, id DESC")]
+            order = " ORDER BY created DESC, id DESC"
+            if phone == OWNER:
+                rows = store.db.execute("SELECT id FROM jobs" + order)
+            else:
+                rows = store.db.execute("SELECT id FROM jobs WHERE phone=?" + order, (phone,))
+            ids = [row[0] for row in rows]
         self.send_response(200)
         self.send_header("Connection", "close")
         self.send_header("Content-Type", "application/json")
@@ -530,17 +639,31 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"]")
 
     def route(self):
-        auth = self.headers.get("Authorization", "")
-        supplied = digest(auth[7:].encode() if auth.startswith("Bearer ") else b"")
-        matches = [role for role, token_hash in self.server.tokens.items()
-                   if hmac.compare_digest(supplied, token_hash)]
-        if not matches:
-            raise Error(401, "unauthorized", "Valid bearer token required")
-        role = matches[0]
-        # Unauthenticated requests, including their drain, keep the short idle deadline.
-        self.extend_deadline()
         method = self.command
         path = self.path
+        if path == "/v1/redeem" and method == "POST":
+            body = self.json(256)
+            self.store.take_redeem_slot()
+            if set(body) != {"code"}:
+                raise bad("Expected code")
+            return self.reply(201, dict(token=self.store.redeem(body["code"])))
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            raise unauthorized()
+        token = auth[7:]
+        supplied = digest(token.encode())
+        matches = [role for role, token_hash in self.server.tokens.items()
+                   if hmac.compare_digest(supplied, token_hash)]
+        phone = OWNER
+        if matches:
+            role = matches[0]
+        else:
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{43}", token):
+                raise unauthorized()
+            phone = self.store.guest(supplied)
+            role = "phone"
+        # Unauthenticated requests, including their drain, keep the short idle deadline.
+        self.extend_deadline()
         if path == "/v1/health" and method == "GET":
             return self.reply(200, dict(ok=True))
         match = re.fullmatch(
@@ -573,10 +696,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = store.claim(self.json())
                 return self.reply(204 if result is None else 200, result)
             if method == "POST":
-                return self.reply(*store.create(self.json()))
-            return self.list_jobs()
+                return self.reply(*store.create(self.json(), phone))
+            return self.list_jobs(phone)
         if action == "source" and method == "PUT":
-            return self.upload(job_id)
+            return self.upload(job_id, phone)
         lease = self.headers.get("X-Lease", "")
         if role == "worker":
             if method == "PUT":
@@ -584,11 +707,12 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST":
                 return self.worker_post(job_id, lease, action)
         with store.lock:
-            job = store.job(job_id)
+            job = store.job(job_id, phone)
             if action == "job":
                 if method == "DELETE":
                     store.maintain()
-                    job = store.job(job_id)
+                    store.check_phone(phone)
+                    job = store.job(job_id, phone)
                     if job["state"] == "running":
                         raise Error(409, "job_running", "Job is running")
                     store.remove(job)

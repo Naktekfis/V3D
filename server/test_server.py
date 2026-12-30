@@ -2,6 +2,7 @@
 
 import concurrent.futures
 from contextlib import contextmanager
+import errno
 import hashlib
 import http.client
 import io
@@ -19,9 +20,11 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 
-from server import CHUNK, MIB, PUMP, Handler, Server, Store
+from server import CHUNK, DAY, GUEST_DAILY, INVITE_SECONDS, MIB, PUMP
+from server import REDEEM_BURST, REDEEM_INTERVAL, Handler, Server, Store
 from setup import provision
 from worker import Client, PinError, pipeline
 
@@ -98,6 +101,36 @@ def wait_for(check, seconds=12):
     raise AssertionError("Condition timed out")
 
 
+class MemoryConnection:
+    def __init__(self, request):
+        self.input = io.BytesIO(request)
+        self.output = bytearray()
+
+    def makefile(self, *_):
+        return self.input
+
+    def sendall(self, data):
+        self.output.extend(data)
+
+
+def handler_request(server, method, path, token, body=None, headers=None):
+    if isinstance(body, dict):
+        body = json.dumps(body).encode()
+    body = body or b""
+    fields = {"Content-Length": str(len(body))}
+    if token is not None:
+        fields["Authorization"] = "Bearer " + token
+    fields.update(headers or {})
+    head = f"{method} /v1{path} HTTP/1.1\r\n"
+    head += "".join(f"{key}: {value}\r\n" for key, value in fields.items())
+    conn = MemoryConnection(head.encode() + b"\r\n" + body)
+    Handler(conn, ("proxy", 0), server)
+    head, payload = conn.output.split(b"\r\n\r\n", 1)
+    if b"application/json" in head:
+        payload = json.loads(payload)
+    return int(head.split()[1]), payload, head
+
+
 class TestServer(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -133,6 +166,13 @@ class TestServer(unittest.TestCase):
             self.proc = None
 
     def start(self, *options, crash=False):
+        try:
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+        except PermissionError as error:
+            if error.errno in (errno.EACCES, errno.EPERM):
+                self.skipTest("loopback TCP is forbidden by the environment")
+            raise
         command = ([PYTHON, "-c", CRASH_SERVER, str(self.root / "fsynced")]
                    if crash else [PYTHON, str(HERE / "server.py")])
         self.proc = subprocess.Popen(command + [
@@ -148,7 +188,8 @@ class TestServer(unittest.TestCase):
     def req(self, method, path, body=None, *, token=None, headers=None):
         conn = http.client.HTTPSConnection("127.0.0.1", self.port, timeout=5,
                                            context=self.cert)
-        request_headers = {"Authorization": "Bearer " + (self.phone if token is None else token)}
+        request_headers = ({} if token == "" else
+                           {"Authorization": "Bearer " + (self.phone if token is None else token)})
         request_headers.update(headers or {})
         if isinstance(body, dict):
             body = json.dumps(body).encode()
@@ -308,6 +349,18 @@ class TestServer(unittest.TestCase):
                     while time.monotonic() - started < 8:
                         conn.sendall(b"x")
                         time.sleep(0.2)
+
+    def test_slow_redeem_keeps_unauthenticated_deadline(self):
+        self.start()
+        with socket.create_connection(("127.0.0.1", self.port), timeout=3) as raw:
+            with self.cert.wrap_socket(raw, server_hostname="localhost") as conn:
+                conn.sendall(b"POST /v1/redeem HTTP/1.1\r\nContent-Length: 64\r\n\r\n{")
+                for _ in range(3):
+                    time.sleep(0.23)
+                    conn.sendall(b" ")
+                started = time.monotonic()
+                self.assertEqual(conn.recv(1), b"")
+                self.assertLess(time.monotonic() - started, 2)
 
     def test_disk_floor(self):
         self.start("--free-bytes", str(1 << 59))
@@ -495,6 +548,273 @@ class TestServer(unittest.TestCase):
         self.assertEqual(self.req("DELETE", f"/jobs/{job}")[0], 204)
 
 
+class TestAccess(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.data = Path(temp.name)
+        self.phone = "owner"
+        self.worker = "worker"
+        self.args = SimpleNamespace(data=self.data, lease_seconds=300, retention_seconds=3600,
+                                    upload_seconds=3600, store_bytes=1 << 30, free_bytes=0,
+                                    request_seconds=30)
+
+    def start(self):
+        self.store = Store(self.args)
+        self.addCleanup(self.store.instance.close)
+        self.addCleanup(self.store.db.close)
+        self.server = SimpleNamespace(store=self.store, active_lock=threading.Lock(), active={},
+                                      tokens={role: sha(token.encode()) for role, token in
+                                              (("phone", self.phone), ("worker", self.worker))})
+
+    def req(self, method, path, body=None, *, token=None, headers=None):
+        return handler_request(self.server, method, path, token, body, headers)
+
+    def admin(self, *args):
+        return subprocess.check_output([PYTHON, str(HERE / "invite.py"), "--data",
+                                        str(self.data), *args], text=True).strip()
+
+    def phones(self):
+        return [json.loads(line) for line in self.admin("list").splitlines()]
+
+    def redeem(self, code, headers=None):
+        return self.req("POST", "/redeem", {"code": code}, headers=headers)
+
+    def guest(self, name="Guest"):
+        status, reply, _ = self.redeem(self.admin("create", name))
+        self.assertEqual(status, 201)
+        return reply["token"]
+
+    def create(self, key, token, size=1):
+        return self.req("POST", "/jobs",
+                        dict(key=key, name=key, type="video", preset="preview", sizes=[size]),
+                        token=token)
+
+    def upload(self, path, token):
+        return self.req("PUT", path + "/source", b"x", token=token, headers={
+            "Content-Range": "bytes 0-0/1", "X-Chunk-SHA256": sha(b"x"),
+        })
+
+    def finish(self, job, lease):
+        for name, data in (("model.glb", GLB), ("metrics.json", b"{}")):
+            reply = self.req("PUT", f"{job}/results/{name}", data, token=self.worker,
+                             headers={"X-Lease": lease, "X-Content-SHA256": sha(data)})
+            self.assertEqual(reply[0], 200)
+        self.assertEqual(self.req("POST", job + "/finish", token=self.worker,
+                                  headers={"X-Lease": lease})[0], 200)
+
+    def test_legacy_database_migration(self):
+        job = "1" * 32
+        request = json.dumps(dict(key="old", name="old", type="video",
+                                  preset="preview", sizes=[1]), sort_keys=True)
+        folder = self.data / "jobs" / job
+        folder.mkdir(parents=True)
+        (folder / "source").write_bytes(b"x")
+        db = sqlite3.connect(self.data / "jobs.sqlite")
+        with db:
+            db.execute("""
+                CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY, key TEXT UNIQUE NOT NULL,
+                    request TEXT NOT NULL, state TEXT NOT NULL,
+                    bytes INTEGER NOT NULL, offset INTEGER NOT NULL DEFAULT 0, sha256 TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    lease TEXT, expires REAL, stage TEXT, outcome TEXT,
+                    error TEXT, message TEXT, created REAL NOT NULL, updated REAL NOT NULL
+                )
+            """)
+            db.execute("""
+                INSERT INTO jobs (id,key,request,state,bytes,offset,sha256,created,updated)
+                VALUES(?,'old',?,'queued',1,1,?,1,2)
+            """, (job, request, sha(b"x")))
+        db.close()
+
+        self.start()
+        reply = self.create("old", self.phone)
+        self.assertEqual((reply[0], reply[1]["id"], reply[1]["offset"]), (200, job, 1))
+        guest = self.guest()
+        self.assertEqual(self.req("GET", "/jobs/" + job, token=guest)[0], 404)
+        self.assertEqual(self.create("old", guest)[0], 201)
+        self.store.db.close()
+        self.store.instance.close()
+        self.start()
+        lease = self.req("POST", "/claim", {"presets": ["preview"]}, token=self.worker)[1]
+        self.assertEqual(lease["id"], job)
+        self.assertEqual(self.req("GET", f"/jobs/{job}/source", token=self.worker,
+                                  headers={"X-Lease": lease["lease"]})[:2], (200, b"x"))
+
+    def test_invitation_lifecycle_and_hashes(self):
+        self.start()
+        before = time.time()
+        code = self.admin("create", "A Guest")
+        self.assertRegex(code, r"^[0-9A-Z]{4}(?:-[0-9A-Z]{4}){2}$")
+        pending, = self.phones()
+        self.assertEqual((pending["name"], pending["status"]), ("A Guest", "pending"))
+        self.assertGreaterEqual(pending["expires"], before + INVITE_SECONDS)
+        self.assertLessEqual(pending["expires"], time.time() + INVITE_SECONDS)
+        stored = self.store.db.execute("SELECT invite_hash FROM phones").fetchone()[0]
+        self.assertEqual(stored, sha(code.replace("-", "").encode()))
+        status, reply, headers = self.redeem(code.lower().replace("-", " "))
+        self.assertEqual(status, 201)
+        self.assertIn(b"Cache-Control: no-store", headers)
+        token = reply["token"]
+        self.assertRegex(token, r"^[a-zA-Z0-9_-]{43}$")
+        row = self.store.db.execute("SELECT invite_hash, token_hash FROM phones").fetchone()
+        self.assertEqual(tuple(row), (None, sha(token.encode())))
+        self.assertEqual(self.phones(), [
+            dict(id=pending["id"], name="A Guest", status="active"),
+        ])
+        expired = self.admin("create", "Expired")
+        with self.store.db:
+            self.store.db.execute("UPDATE phones SET expires=? WHERE name='Expired'", (before,))
+        canceled = self.admin("create", "Canceled")
+        canceled_id = next(row["id"] for row in self.phones() if row["name"] == "Canceled")
+        self.admin("revoke", canceled_id)
+        invalid = self.redeem("1111-1111-1111")[:2]
+        self.assertEqual((invalid[0], invalid[1]["error"]), (400, "invalid_code"))
+        for rejected in (code, expired, canceled):
+            self.assertEqual(self.redeem(rejected)[:2], invalid)
+        self.assertEqual(self.req("POST", "/redeem", b"x" * 257)[1]["error"], "body_too_large")
+        self.assertEqual(self.req("POST", "/redeem", b"{")[1]["error"], "bad_request")
+        self.assertEqual(self.redeem(code, {"Transfer-Encoding": "chunked"})[0], 400)
+
+    def test_concurrent_redeems(self):
+        self.start()
+        code = self.admin("create", "One phone")
+        barrier = threading.Barrier(2)
+
+        def redeem(_):
+            barrier.wait(timeout=5)
+            return self.redeem(code)
+
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            replies = sorted(pool.map(redeem, range(2)), key=lambda reply: reply[0])
+        self.assertEqual([reply[0] for reply in replies], [201, 400])
+        self.assertEqual(replies[1][1]["error"], "invalid_code")
+        self.assertEqual(self.req("GET", "/health", token=replies[0][1]["token"])[0], 200)
+
+    def test_global_redeem_rate_limit_and_refill(self):
+        self.start()
+        code = self.admin("create", "After the rate limit")
+        started = self.store.redeem_updated
+        with patch("server.time.monotonic", return_value=started) as monotonic:
+            for attempt in range(REDEEM_BURST):
+                self.assertEqual(self.redeem("1111-1111-1111", {
+                    "X-Forwarded-For": f"192.0.2.{attempt + 1}",
+                })[0], 400)
+            status, reply, headers = self.redeem(code)
+            self.assertEqual((status, reply["error"]), (429, "rate_limited"))
+            self.assertIn(f"Retry-After: {REDEEM_INTERVAL}".encode(), headers)
+            self.assertEqual(self.req("GET", "/health", token=self.phone)[0], 200)
+            monotonic.return_value += REDEEM_INTERVAL
+            self.assertEqual(self.redeem(code)[0], 201)
+
+    def test_phone_job_routes_and_keys(self):
+        self.start()
+        alice, bob = self.guest("Alice"), self.guest("Bob")
+        first = self.create("shared-key", alice)[1]["id"]
+        second = self.create("shared-key", bob)[1]["id"]
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.create("shared-key", alice)[:2],
+                         (200, dict(id=first, offset=0, chunk_bytes=CHUNK)))
+        self.assertEqual(self.create("shared-key", alice, size=2)[1]["error"], "key_conflict")
+        path = "/jobs/" + first
+        missing = "/jobs/" + "0" * 32
+        self.assertEqual(self.upload(path, bob)[:2], self.upload(missing, bob)[:2])
+        self.assertEqual(self.upload(path, alice)[0], 200)
+        lease = self.req("POST", "/claim", {"presets": ["preview"]}, token=self.worker)[1]
+        self.assertEqual(lease["id"], first)
+        self.finish(path, lease["lease"])
+        for method, suffix in (("GET", ""), ("GET", "/model.glb"), ("DELETE", "")):
+            absent = self.req(method, missing + suffix, token=bob)[:2]
+            self.assertEqual(absent[0], 404)
+            self.assertEqual(self.req(method, path + suffix, token=bob)[:2], absent)
+        for method, suffix in (("GET", "/source"), ("POST", "/heartbeat"), ("POST", "/finish"),
+                               ("POST", "/fail"), ("PUT", "/results/model.glb"),
+                               ("PUT", "/results/metrics.json")):
+            self.assertEqual(self.req(method, path + suffix, token=alice)[0], 403)
+        self.assertEqual(self.req("POST", "/claim", token=alice)[0], 403)
+        self.assertEqual(self.req("GET", path + "/model.glb", token=alice)[:2], (200, GLB))
+        self.assertEqual(self.req("GET", path + "/model.glb", token=self.phone)[:2], (200, GLB))
+        for token, expected in ((alice, {first}), (bob, {second}), (self.phone, {first, second})):
+            jobs = self.req("GET", "/jobs", token=token)[1]
+            self.assertEqual({job["id"] for job in jobs}, expected)
+        self.assertEqual(self.req("DELETE", path, token=alice)[0], 204)
+        self.assertEqual(self.req("GET", path, token=self.phone)[0], 404)
+
+    def test_revocation_while_phone_is_using_server(self):
+        self.start()
+        token = self.guest()
+        job = "/jobs/" + self.create("keep", token)[1]["id"]
+        self.assertEqual(self.req("GET", job, token=token)[0], 200)
+        phone_id = self.phones()[0]["id"]
+        revoke = self.admin
+
+        class RevokingInput(io.BytesIO):
+            def readinto(self, chunk):
+                revoke("revoke", phone_id)
+                return super().readinto(chunk)
+
+        def makefile(connection, *_):
+            return RevokingInput(connection.input.getvalue())
+
+        with patch.object(MemoryConnection, "makefile", makefile):
+            self.assertEqual(self.upload(job, token)[0], 401)
+        self.assertEqual(self.req("GET", "/health", token=token)[0], 401)
+        self.assertEqual(self.req("GET", job, token=token)[0], 401)
+        self.assertEqual(self.create("denied", token)[0], 401)
+        self.assertEqual(self.phones()[0]["status"], "revoked")
+        with self.store.db:
+            self.store.db.execute("UPDATE jobs SET updated=0")
+        self.store.maintain()
+        owned = self.req("GET", job, token=self.phone)[1]
+        self.assertEqual((owned["state"], owned["offset"]), ("uploading", 0))
+        self.assertEqual(self.req("DELETE", job, token=self.phone)[0], 204)
+
+    def test_guest_limits_survive_deletion_and_owner_is_exempt(self):
+        self.start()
+        guest = self.guest()
+        first = self.create("first", guest)[1]["id"]
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            attempts = list(pool.map(lambda key: self.create(key, guest), ("second", "third")))
+        accepted = next(reply for reply in attempts if reply[0] == 201)
+        limited = next(reply for reply in attempts if reply[0] == 429)
+        self.assertEqual(limited[1]["error"], "unfinished_limit")
+        self.assertEqual(self.create("first", guest)[0], 200)
+        for job in (first, accepted[1]["id"]):
+            self.assertEqual(self.req("DELETE", "/jobs/" + job, token=guest)[0], 204)
+        for n in range(GUEST_DAILY - 2):
+            status, job, _ = self.create(str(n), guest)
+            self.assertEqual(status, 201)
+            self.assertEqual(self.req("DELETE", "/jobs/" + job["id"], token=guest)[0], 204)
+        reply = self.create("next", guest)
+        self.assertEqual((reply[0], reply[1]["error"]), (429, "daily_limit"))
+        for n in range(GUEST_DAILY + 1):
+            self.assertEqual(self.create(str(n), self.phone)[0], 201)
+        with self.store.db:
+            self.store.db.execute("UPDATE guest_creations SET created=created-?", (DAY,))
+        self.assertEqual(self.create("next", guest)[0], 201)
+
+    def test_ahead_includes_running_and_earlier_queued_jobs(self):
+        self.start()
+        guest = self.guest()
+        running = self.create("running", self.phone)[1]["id"]
+        self.assertEqual(self.upload("/jobs/" + running, self.phone)[0], 200)
+        claim = self.req("POST", "/claim", {"presets": ["preview"]}, token=self.worker)[1]
+        self.assertEqual(claim["id"], running)
+        earlier = "/jobs/" + self.create("earlier", self.phone)[1]["id"]
+        later = "/jobs/" + self.create("later", guest)[1]["id"]
+        self.assertNotIn("ahead", self.req("GET", later, token=guest)[1])
+        self.assertEqual(self.upload(earlier, self.phone)[0], 200)
+        self.assertEqual(self.upload(later, guest)[0], 200)
+        self.assertEqual(self.req("GET", earlier, token=self.phone)[1]["ahead"], 1)
+        self.assertEqual(self.req("GET", later, token=guest)[1]["ahead"], 2)
+        listed, = self.req("GET", "/jobs", token=guest)[1]
+        self.assertEqual((listed["id"], listed["ahead"]), (later.split("/")[-1], 2))
+        self.finish("/jobs/" + running, claim["lease"])
+        self.assertEqual(self.req("DELETE", earlier, token=self.phone)[0], 204)
+        self.assertEqual(self.req("GET", later, token=guest)[1]["ahead"], 0)
+
+
 def local_smoke():
     """Run a storage, handler and pipeline smoke without a listening socket."""
     os.umask(0o077)
@@ -511,32 +831,8 @@ def local_smoke():
                   (("phone", phone), ("worker", worker))}
         server = SimpleNamespace(store=store, tokens=hashes, active_lock=threading.Lock(), active={})
 
-        class Connection:
-            def __init__(self, request):
-                self.input = io.BytesIO(request)
-                self.output = bytearray()
-
-            def makefile(self, *_):
-                return self.input
-
-            def sendall(self, data):
-                self.output.extend(data)
-
         def request(method, path, token=phone, body=None, **headers):
-            if isinstance(body, dict):
-                body = json.dumps(body).encode()
-            body = body or b""
-            fields = {"Authorization": "Bearer " + token, "Content-Length": str(len(body)),
-                      **headers}
-            head = f"{method} /v1{path} HTTP/1.1\r\n"
-            head += "".join(f"{key}: {value}\r\n" for key, value in fields.items())
-            conn = Connection(head.encode() + b"\r\n" + body)
-            Handler(conn, ("test", 0), server)
-            head, payload = conn.output.split(b"\r\n\r\n", 1)
-            code = int(head.split()[1])
-            if b"application/json" in head:
-                payload = json.loads(payload)
-            return code, payload, head
+            return handler_request(server, method, path, token, body, headers)
 
         assert request("GET", "/health")[0] == 200
         assert request("GET", "/health", token="wrong")[0] == 401

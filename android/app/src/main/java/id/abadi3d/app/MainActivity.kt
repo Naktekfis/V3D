@@ -67,6 +67,11 @@ class MainActivity : Activity() {
     private var captureBox: LinearLayout? = null
     private var polled = 0L
     private var detailStatus: TextView? = null
+    private var loadingPanel: LinearLayout? = null
+    private var loadingLine: TextView? = null
+    private var mascot: MascotView? = null
+    private var loadingStage: LoadingMessage? = null
+    private var loadingSince = 0L
     private var detailControls: LinearLayout? = null
     private var nameInput: EditText? = null
     private var presetInput: RadioGroup? = null
@@ -157,11 +162,13 @@ class MainActivity : Activity() {
         main.removeCallbacks(refresh)
         super.onPause()
     }
+        mascot?.pause()
 
     override fun onDestroy() {
         capture?.close()
         io.shutdown()
         super.onDestroy()
+        mascot?.pause()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -215,6 +222,10 @@ class MainActivity : Activity() {
         detailStatus = null
         detailControls = null
         nameInput = null
+        clearMascot()
+        loadingPanel = null
+        loadingLine = null
+        loadingStage = null
         presetInput = null
         homeList = null
         captureBox = null
@@ -541,6 +552,14 @@ class MainActivity : Activity() {
         val state = label(item)
         val signature = "$state:${item.state}:${item.deleting}:${item.modelBytes}"
         if (signature == detailSignature) return
+            loadingPanel = column().apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                visibility = View.GONE
+                loadingLine = text("", 20, bold = true).apply {
+                    gravity = Gravity.CENTER
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }.also { addView(it) }
+            }.also { content.addView(it) }
         detailSignature = signature
         detailStatus?.text = state
         val controls = detailControls ?: return
@@ -551,6 +570,7 @@ class MainActivity : Activity() {
         }
         if (item.state == "ready" && validModel(item)) controls.addView(action("Buka model", primary = true) { showModel(item) })
         if (item.state in listOf("failed", "server_error", "server_full")) {
+        refreshLoading(item)
             controls.addView(action("Rekam ulang", primary = item.state == "failed") { openCamera(item.type) })
         }
         if (item.state in listOf("blocked", "unconfigured")) {
@@ -577,6 +597,45 @@ class MainActivity : Activity() {
         }
         model = display
         frame.addView(display, LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+    private fun refreshLoading(item: Item) {
+        val panel = loadingPanel ?: return
+        val stage = if (item.deleting) null else loadingMessage(item.state, item.stage, 0)
+        if (stage != loadingStage) {
+            if (stage?.model != loadingStage?.model) {
+                clearMascot()
+                if (stage != null) {
+                    mascot = MascotView(this, stage.model, background).also {
+                        panel.addView(it, 0, LinearLayout.LayoutParams(dp(160), dp(160)))
+                    }
+                }
+            }
+            loadingStage = stage
+            loadingSince = SystemClock.elapsedRealtime()
+        }
+        val visibility = if (stage == null) View.GONE else View.VISIBLE
+        if (panel.visibility != visibility) {
+            panel.visibility = visibility
+            detailStatus?.apply {
+                textSize = if (stage == null) 20f else 15f
+                gravity = if (stage == null) Gravity.TOP or Gravity.START else Gravity.CENTER
+                setTextColor(if (stage == null) this@MainActivity.foreground else muted)
+            }
+        }
+        if (stage != null) {
+            val message = loadingMessage(item.state, item.stage, SystemClock.elapsedRealtime() - loadingSince)
+            loadingLine?.let { if (it.text != message?.line) it.text = message?.line }
+            if (active) mascot?.resume()
+        }
+    }
+
+    private fun clearMascot() {
+        mascot?.let {
+            it.pause()
+            loadingPanel?.removeView(it)
+        }
+        mascot = null
+    }
+
         content.addView(frame, LinearLayout.LayoutParams(MATCH_PARENT, dp(300)))
         updateModelHeight()
         if (!active) display.onPause()

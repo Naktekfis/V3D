@@ -14,11 +14,18 @@ import java.nio.ByteOrder
 import java.nio.channels.FileChannel
 import kotlin.math.sqrt
 
-internal class Glb(file: File) {
-    private val data = RandomAccessFile(file, "r").use {
+internal class Glb private constructor(private val data: ByteBuffer) {
+    constructor(file: File) : this(RandomAccessFile(file, "r").use {
         require(it.length() in 20..MODEL_LIMIT)
         it.channel.map(FileChannel.MapMode.READ_ONLY, 0, it.length()).order(ByteOrder.LITTLE_ENDIAN)
-    }
+    })
+
+    constructor(bytes: ByteArray) : this(ByteBuffer.allocateDirect(bytes.size.also {
+        require(it.toLong() in 20..MODEL_LIMIT)
+    }).order(ByteOrder.LITTLE_ENDIAN).apply {
+        put(bytes)
+        rewind()
+    })
     private val json: JSONObject
     private val binary: ByteBuffer
     val parts: List<Part>

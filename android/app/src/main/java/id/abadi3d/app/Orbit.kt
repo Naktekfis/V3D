@@ -6,7 +6,8 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.view.View
-import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.max
@@ -21,40 +22,109 @@ internal fun cameraHeading(matrix: FloatArray): Float? {
     return if (hypot(x, y) < 0.3f) null else Math.toDegrees(atan2(x, y).toDouble()).toFloat()
 }
 
+internal enum class Height { GOOD, LOW, HIGH }
+
+/** How far below the horizon the back camera looks, in degrees. */
+internal fun cameraPitch(matrix: FloatArray) = Math.toDegrees(asin(matrix[8].coerceIn(-1f, 1f)).toDouble()).toFloat()
+
+private fun rotationBetween(a: FloatArray, b: FloatArray): Float {
+    var trace = 0f
+    for (i in 0 until 9) trace += a[i] * b[i]
+    return Math.toDegrees(acos(((trace - 1) / 2).coerceIn(-1f, 1f)).toDouble()).toFloat()
+}
+
+// Lenient on purpose: thresholds come from hand-held recordings that did and did not reconstruct.
 // shortcut: counts how far the phone has turned, not where it is, so spinning on the spot also counts;
 // real position tracking (ARCore) only if users fill the ring without walking around the object.
 internal class Orbit {
+    private val recent = ArrayDeque<Pair<Long, FloatArray>>()
     private var last = Float.NaN
     private var total = 0f
     private var low = 0f
     private var high = 0f
-    private var markTime = 0L
-    private var markTotal = 0f
+    private var pending = Height.GOOD
+    private var pendingSince = 0L
     var fast = false
+        private set
+    var height = Height.GOOD
         private set
     val started get() = !last.isNaN()
     val degrees get() = (high - low).coerceAtMost(360f)
     val percent get() = (degrees / 3.6f).toInt()
 
-    fun add(heading: Float, millis: Long) {
-        if (!started) {
-            last = heading
-            markTime = millis
-            return
+    /** Takes a device-to-world rotation matrix. */
+    fun add(matrix: FloatArray, millis: Long) {
+        recent.addLast(millis to matrix.copyOf())
+        while (recent.size > 1 && millis - recent[1].first >= 1000) recent.removeFirst()
+        val (then, old) = recent.first()
+        // Net rotation over about a second, so that hand tremor does not count.
+        if (millis - then >= 1000) fast = rotationBetween(old, matrix) * 1000 / (millis - then) > if (fast) 25 else 35
+
+        val pitch = cameraPitch(matrix)
+        val now = when {
+            pitch < if (height == Height.LOW) 15 else 10 -> Height.LOW
+            pitch > if (height == Height.HIGH) 70 else 75 -> Height.HIGH
+            else -> Height.GOOD
         }
-        var step = heading - last
-        if (step > 180) step -= 360
-        if (step < -180) step += 360
+        if (now != pending) {
+            pending = now
+            pendingSince = millis
+        }
+        if (now == Height.GOOD || millis - pendingSince >= 1500) height = now
+
+        cameraHeading(matrix)?.let(::turn)
+    }
+
+    private fun turn(heading: Float) {
+        if (started) {
+            var step = heading - last
+            if (step > 180) step -= 360
+            if (step < -180) step += 360
+            total += step
+            low = min(low, total)
+            high = max(high, total)
+        }
         last = heading
-        total += step
-        low = min(low, total)
-        high = max(high, total)
-        val elapsed = millis - markTime
-        if (elapsed >= 500) {
-            // A full circle in 40 to 60 s is 6 to 9 degrees per second. Hysteresis keeps the warning steady.
-            fast = abs(total - markTotal) * 1000 / elapsed > if (fast) 11 else 15
-            markTime = millis
-            markTotal = total
+    }
+
+    /** The one thing worth saying now: speed first, then height, then progress. */
+    fun hint(seconds: Long) = when {
+        fast -> "Pelan sedikit"
+        height == Height.LOW -> "Angkat HP, lihat sedikit dari atas"
+        height == Height.HIGH -> "Turunkan HP sedikit"
+        seconds < 5 -> "Jaga benda utuh di dalam bingkai"
+        percent == 100 -> "Satu putaran penuh. Boleh selesai atau putar sekali lagi"
+        started -> "Kelilingi benda"
+        else -> "Rekam 40 sampai 60 detik"
+    }
+}
+
+/** Thin corner marks inside the camera image, to keep the whole object in frame. */
+internal class GuideView(context: Context, private val longSide: Float) : View(context) {
+    private val density = resources.displayMetrics.density
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * density
+        color = Color.argb(190, 255, 255, 255)
+        setShadowLayer(2 * density, 0f, 0f, Color.argb(160, 0, 0, 0))
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        // The preview is fitted, not cropped, so the marks follow the image and not the black bars.
+        val ratio = if (width < height) 1 / longSide else longSide
+        val wide = min(width.toFloat(), height * ratio)
+        val tall = wide / ratio
+        val inset = 0.07f * min(wide, tall)
+        val arm = 0.09f * min(wide, tall)
+        val left = (width - wide) / 2 + inset
+        val top = (height - tall) / 2 + inset
+        val right = width - left
+        val bottom = height - top
+        for ((x, dx) in listOf(left to arm, right to -arm)) {
+            for ((y, dy) in listOf(top to arm, bottom to -arm)) {
+                canvas.drawLine(x, y, x + dx, y, paint)
+                canvas.drawLine(x, y, x, y + dy, paint)
+            }
         }
     }
 }

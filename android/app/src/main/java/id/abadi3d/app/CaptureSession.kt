@@ -90,7 +90,7 @@ internal class CaptureSession(
         private val matrix = FloatArray(9)
         override fun onSensorChanged(event: SensorEvent) {
             SensorManager.getRotationMatrixFromVector(matrix, event.values)
-            cameraHeading(matrix)?.let { orbit.add(it, event.timestamp / 1_000_000) }
+            orbit.add(matrix, event.timestamp / 1_000_000)
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -278,8 +278,11 @@ internal class CaptureSession(
             .setFileSizeLimit(minOf(JOB_LIMIT - 1024 * 1024, space)).build()
         orbit = Orbit()
         // The game vector ignores the magnetometer, which metal furniture disturbs indoors.
+        // shortcut: without a gyroscope only the noisier geomagnetic vector exists, and indoor metal
+        // bends its heading; position tracking would be needed if the ring proves unreliable there.
         (sensors.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
-            ?: sensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR))
+            ?: sensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+            ?: sensors.getDefaultSensor(Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR))
             ?.let { sensors.registerListener(turning, it, SensorManager.SENSOR_DELAY_UI) }
         recording = checkNotNull(movie).output.prepareRecording(context, options)
             .start(main) { event ->
@@ -290,13 +293,7 @@ internal class CaptureSession(
                             val seconds = event.recordingStats.recordedDurationNanos / 1_000_000_000
                             val time = String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60)
                             val turn = orbit.takeIf { it.started }?.percent
-                            val advice = when {
-                                orbit.fast -> "Pelan sedikit"
-                                turn == 100 -> "Satu putaran penuh"
-                                turn != null -> "Kelilingi benda"
-                                else -> "Rekam 40 sampai 60 detik"
-                            }
-                            update(CaptureUi("$time · $advice", canFinish = true, busy = true,
+                            update(CaptureUi("$time · ${orbit.hint(seconds)}", canFinish = true, busy = true,
                                 turn = turn, fast = orbit.fast))
                             if (context.filesDir.usableSpace < FREE_RESERVE) {
                                 note = "Video dihentikan karena ruang penyimpanan hampir habis."
@@ -321,6 +318,9 @@ internal class CaptureSession(
             val message = when {
                 interrupted -> "Video disimpan ketika kamera terjeda."
                 note.isNotBlank() -> note
+                event.error == VideoRecordEvent.Finalize.ERROR_FILE_SIZE_LIMIT_REACHED ||
+                    event.error == VideoRecordEvent.Finalize.ERROR_INSUFFICIENT_STORAGE ->
+                    "Video dihentikan karena batas ruang penyimpanan."
                 event.hasError() -> "Video disimpan sampai kamera berhenti merekam."
                 else -> ""
             }

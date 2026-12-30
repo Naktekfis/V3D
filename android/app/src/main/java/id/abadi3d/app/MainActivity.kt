@@ -346,7 +346,9 @@ class MainActivity : Activity() {
         val ring = RingView(this).apply { visibility = View.GONE }
         box.addView(FrameLayout(this).apply {
             addView(live, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-            addView(ring, FrameLayout.LayoutParams(dp(76), dp(76), Gravity.TOP or Gravity.END).apply {
+            addView(GuideView(context, if (mode == "video") 16f / 9 else 4f / 3),
+                FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(ring, FrameLayout.LayoutParams(dp(76), dp(76), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
                 setMargins(dp(10), dp(10), dp(10), dp(10))
             })
         })
@@ -354,6 +356,8 @@ class MainActivity : Activity() {
         captureBox = box
         arrangeCapture()
         val caption = text("Membuka kamera…", 17, accent, bold = true)
+        // Long hints take two lines; the preview must not jump when they change.
+        caption.minLines = 2
         content.addView(caption)
         val buttons = row()
         val start = action(if (draft != null && mode == "photos") "Lanjutkan" else "Mulai", primary = true) {
@@ -369,7 +373,7 @@ class MainActivity : Activity() {
         buttons.addView(stop, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         content.addView(buttons)
         content.addView(text("Kelilingi benda satu putaran penuh, pelan, sekitar 40 sampai 60 detik. Benda diam dan terlihat utuh, dengan sedikit ruang di sekelilingnya.", 15))
-        content.addView(text("Alas bermotif yang tidak mengilap membantu. Hindari meja polos mengilap dan benda bening.", 15, muted))
+        content.addView(text("Alas bermotif seperti koran membantu. Hindari alas polos dan mengilap. Benda bening juga sulit terbaca.", 15, muted))
         val discard = action("Buang draf") {
             store.readDraft()?.let { pending ->
                 confirm("Buang draf?", "Rekaman ini akan dihapus dari HP.", "Buang") {
@@ -546,10 +550,12 @@ class MainActivity : Activity() {
             return
         }
         if (item.state == "ready" && validModel(item)) controls.addView(action("Buka model", primary = true) { showModel(item) })
-        if (item.state in listOf("failed", "blocked", "server_error", "server_full")) {
+        if (item.state in listOf("failed", "server_error", "server_full")) {
             controls.addView(action("Rekam ulang", primary = item.state == "failed") { openCamera(item.type) })
         }
-        if (item.state in listOf("blocked", "unconfigured")) controls.addView(action("Pengaturan") { showSettings() })
+        if (item.state in listOf("blocked", "unconfigured")) {
+            controls.addView(action("Pengaturan", primary = true) { showSettings() })
+        }
         if (item.state == "ready" && !validModel(item)) controls.addView(action("Unduh kembali", primary = true) {
             store.change(item.id) { it.copy(state = "waiting", modelBytes = 0) }
             SyncWorker.schedule(this, item.id, replace = true)
@@ -583,6 +589,9 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         content.addView(controls)
         content.addView(text("${preset(item)} · ${size(item.modelBytes)} · Tersedia luring", 15, muted))
+        item.metrics.optJSONObject("capture")?.optJSONArray("tips")?.let { tips ->
+            for (i in 0 until minOf(tips.length(), 2)) content.addView(text(tips.optString(i), 15))
+        }
         listOf("compromises" to "Penyesuaian model", "warnings" to "Catatan").forEach { (key, title) ->
             val notes = item.metrics.optJSONArray(key)
             if (notes != null && notes.length() > 0) {
@@ -726,6 +735,7 @@ class MainActivity : Activity() {
         val settings = Settings.read(this)
         return when (item.state) {
             "unconfigured" -> item.message.ifBlank { "Atur koneksi server" }
+            "blocked" -> item.message
             "waiting", "waiting_network", "uploading", "waiting_server" -> {
                 when {
                     settings.validate() != null -> "Atur koneksi server"

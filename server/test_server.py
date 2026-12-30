@@ -626,6 +626,12 @@ class TestAccess(unittest.TestCase):
         self.assertEqual(self.req("POST", job + "/finish", token=self.worker,
                                   headers={"X-Lease": lease})[0], 200)
 
+    def test_slow_guest_uploads_do_not_hold_up_the_owner(self):
+        self.start()
+        self.store.chunk_slots = None  # Entering it would fail.
+        job = "/jobs/" + self.create("mine", self.phone)[1]["id"]
+        self.assertEqual(self.upload(job, self.phone)[0], 200)
+
     def test_guests_leave_room_for_the_owner(self):
         self.start()
         self.args.store_bytes = 100 * MIB

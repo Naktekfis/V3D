@@ -91,7 +91,8 @@ class Store:
         self.root.mkdir(mode=0o700, exist_ok=True)
         sync_dir(args.data)
         self.lock = threading.RLock()
-        self.chunk_slots = threading.BoundedSemaphore(4)  # Bounds chunk memory.
+        self.chunk_slots = threading.BoundedSemaphore(3)  # Bounds chunk memory.
+        self.owner_chunks = threading.BoundedSemaphore(1)  # Slow guests cannot hold this one.
         self.reserved = 0
         self.source_hashes = {}
         self.redeem_lock = threading.Lock()
@@ -507,7 +508,7 @@ class Handler(BaseHTTPRequestHandler):
         expected = self.hash_header("X-Chunk-SHA256")
         with self.store.lock:
             self.store.check_chunk(self.store.job(job_id, phone), start, end, total, length)
-        with self.store.chunk_slots:
+        with self.store.owner_chunks if phone == OWNER else self.store.chunk_slots:
             with self.store.lock:
                 self.store.check_phone(phone)
                 self.store.check_chunk(self.store.job(job_id, phone), start, end, total, length)

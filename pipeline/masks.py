@@ -91,6 +91,10 @@ def segment_views(views, images, segment, rough):
             if not cut:
                 break
             half *= 1.4
+        else:
+            x0 = y0 = 0
+            x1, y1 = width, height
+            crop = segment(image)
         labels, areas, centroids, keep = pieces(crop)
         full = np.zeros((height, width), np.uint8)
         if keep:

@@ -31,7 +31,9 @@ def strongest_features(database, limit=500):
     with sqlite3.connect(database) as db:
         rows = db.execute(
             "SELECT i.name, k.rows, k.cols, k.data, d.data FROM images i JOIN keypoints k USING (image_id)"
-            " JOIN descriptors d USING (image_id) ORDER BY i.name")
+            " JOIN descriptors d USING (image_id)"
+            " WHERE k.rows > 0 AND d.rows > 0 AND k.data IS NOT NULL AND d.data IS NOT NULL"
+            " ORDER BY i.name")
         for name, count, columns, keypoints, descriptors in rows:
             shape = np.frombuffer(keypoints, np.float32).reshape(count, columns)[:, 2:]
             size = np.abs(shape[:, 0] * shape[:, 3] - shape[:, 1] * shape[:, 2]) if columns == 6 else shape[:, 0]
@@ -54,10 +56,12 @@ def likely_pairs(features, ordered, partners=8):
                 continue
             scores = features[i] @ features[j].T
             match = scores.argmax(axis=1)
-            second = np.partition(scores, -2, axis=1)[:, -2]
-            mutual = scores.argmax(axis=0)[match] == np.arange(len(match))
-            distance = np.sqrt(np.maximum(0, 2 - 2 * scores.max(axis=1)))
-            good = mutual & (distance < 0.85 * np.sqrt(np.maximum(0, 2 - 2 * second)))
+            rows = np.flatnonzero(scores.argmax(axis=0)[match] == np.arange(len(match)))
+            columns = match[rows]
+            distance = np.sqrt(np.maximum(0, 2 - 2 * scores[rows, columns]))
+            scores[rows, columns] = -np.inf
+            second = scores[rows].max(axis=1)
+            good = distance < 0.85 * np.sqrt(np.maximum(0, 2 - 2 * second))
             alike[i, j] = alike[j, i] = good.sum()
     pairs = set()
     for i in range(count):
@@ -77,7 +81,10 @@ def solve_poses(work, kind, count, settings):
         "--SiftExtraction.max_image_size", settings.edge,
         "--SiftExtraction.max_num_features", settings.features,
     ])
-    names, features = zip(*strongest_features(work / "features.sqlite"))
+    found = list(strongest_features(work / "features.sqlite"))
+    if not found:
+        raise CaptureError("no_poses", NEED_VIEWS)
+    names, features = zip(*found)
     pairs = likely_pairs(features, kind == "video")
     if not pairs:
         raise CaptureError("no_poses", NEED_VIEWS)

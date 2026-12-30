@@ -21,6 +21,7 @@ class CaptureError(Exception):
 
 MIN_VIEWS = 8
 MIN_SHARPNESS = 18
+MIN_TRACKS = 14
 # Movement in pixels, at 512 pixels a side, once a new view shares too little to track.
 LOST = 60
 MAX_BYTES = 2 << 30
@@ -113,7 +114,7 @@ def motion(previous, current, features):
     """Median pixels the picture moved, 0 when it is too little to be a new view."""
     if previous.shape != current.shape:
         return LOST
-    if features is None or len(features) < 14:
+    if features is None or len(features) < MIN_TRACKS:
         return 0
     if np.mean(cv2.absdiff(previous, current)) < 1.5:
         return 0
@@ -126,7 +127,7 @@ def motion(previous, current, features):
         return 0
     reliable = (status[:, 0].astype(bool) & back_status[:, 0].astype(bool)
                 & (np.linalg.norm((features - back)[:, 0], axis=1) < 1.1))
-    if reliable.sum() < 14:
+    if reliable.sum() < MIN_TRACKS:
         # An abrupt viewpoint jump can leave few tracks. Require a substantial
         # structural change, not just exposure or a noisy stationary frame.
         return LOST * (np.corrcoef(previous[::4, ::4].ravel(), current[::4, ::4].ravel())[0, 1] < 0.80)
@@ -282,10 +283,13 @@ def select_frames(kind, source, work, config, compromises, *, video_quality=None
             continue
         step = LOST if previous is None else motion(previous, gray, features)
         if step:
+            following = track(gray)
+            if following is None or len(following) < MIN_TRACKS:
+                continue
             travelled += step
             accepted.append((score, path, travelled))
             previous = gray
-            features = track(gray)
+            features = following
             seen.append(signature)
     if len(accepted) < MIN_VIEWS:
         raise CaptureError("too_few_views", NEED_VIEWS)

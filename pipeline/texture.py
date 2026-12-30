@@ -145,6 +145,8 @@ def rasterize(uv, edge):
 
 
 def sample(image, pixel):
+    if not len(pixel):
+        return np.empty((0, 1 if image.ndim == 2 else image.shape[2]), image.dtype)
     maps = np.pad(pixel, ((0, -len(pixel) % 1024), (0, 0))).reshape(-1, 1024, 2).astype(np.float32)
     values = cv2.remap(image, maps, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     return values.reshape(len(maps) * 1024, -1)[:len(pixel)]
@@ -222,32 +224,42 @@ def choose_views(quality, links):
     return share / np.maximum(share.sum(axis=0), 1e-9)
 
 
-def visible(views, i, mask, points, normals, texels, tolerance):
-    """Quality of view i for each point: 0 when hidden, grazing or off the object."""
-    cell = 1 / 6
-    height, width = (int(s * cell) + 1 for s in mask.shape)
+def photo_pixels(pixel, depth, shape):
+    height, width = shape[:2]
+    return ((depth > 0) & (pixel[:, 0] >= 0) & (pixel[:, 0] <= width - 1)
+            & (pixel[:, 1] >= 0) & (pixel[:, 1] <= height - 1))
 
-    def cells(points):
-        pixel, depth = views.project(i, points)
-        inside = ((pixel >= 0) & (pixel <= (mask.shape[1] - 1, mask.shape[0] - 1))).all(axis=1) & (depth > 0)
-        at = np.flatnonzero(inside)
-        return pixel, depth, at, ((pixel[at, 1] * cell).astype(int) * width + (pixel[at, 0] * cell).astype(int))
 
-    # Atlas texels cover the surface densely enough to act as a depth buffer.
-    _, depth, at, key = cells(texels)
-    nearest = np.full(width * height, np.inf, np.float32)
-    np.minimum.at(nearest, key, depth[at])
-    pixel, depth, at, key = cells(points)
-    ray = views.eyes[i].astype(np.float32) - points[at]
-    facing = np.einsum("ij,ij->i", ray, normals[at]) / np.linalg.norm(ray, axis=1)
+def depth_cells(pixel, width):
+    return (pixel[:, 1] * (1 / 6)).astype(int) * (width // 6 + 1) + (pixel[:, 0] * (1 / 6)).astype(int)
+
+
+def safe_mask(mask):
     # Stay off the silhouette edge, where the background bleeds in.
     margin = max(3, round(0.006 * max(mask.shape))) | 1
-    safe = cv2.erode(mask, np.ones((margin, margin), np.uint8))
-    good = (depth[at] < nearest[key] + tolerance) & (facing > 0.2) & (sample(safe, pixel[at])[:, 0] > 127)
+    return cv2.erode(mask, np.ones((margin, margin), np.uint8))
+
+
+def visible(views, i, mask, photo, points, normals, texels, tolerance):
+    """Quality of view i for each vertex and the depth buffer for the texels."""
+    height, width = mask.shape
+    bounds = min(height, photo.shape[0]), min(width, photo.shape[1])
+    # Atlas texels cover the surface densely enough to act as a depth buffer.
+    pixel, depth = views.project(i, texels)
+    at = photo_pixels(pixel, depth, bounds)
+    nearest = np.full((height // 6 + 1) * (width // 6 + 1), np.inf, np.float32)
+    np.minimum.at(nearest, depth_cells(pixel[at], width), depth[at])
+    pixel, depth = views.project(i, points)
+    at = np.flatnonzero(photo_pixels(pixel, depth, bounds))
+    key = depth_cells(pixel[at], width)
+    ray = views.eyes[i].astype(np.float32) - points[at]
+    facing = np.einsum("ij,ij->i", ray, normals[at]) / np.linalg.norm(ray, axis=1)
+    good = ((depth[at] < nearest[key] + tolerance) & (facing > 0.2)
+            & (sample(safe_mask(mask), pixel[at])[:, 0] > 127))
     quality = np.zeros(len(points), np.float32)
     # Facing decides first, then how many photo pixels the surface gets.
     quality[at[good]] = facing[good] ** 3 * views.focal(i) / depth[at[good]]
-    return quality, pixel
+    return quality, pixel, nearest
 
 
 def bake(views, images, masks, used, frame, vertices, faces, edge):
@@ -266,12 +278,14 @@ def bake(views, images, masks, used, frame, vertices, faces, edge):
 
     quality = np.zeros((len(used), len(vertices)), np.float32)
     colours = np.zeros((len(used), len(vertices), 3), np.float32)
+    depths = []
     for k, i in enumerate(used):
-        quality[k], pixel = visible(views, i, masks[i], world, normals, texels, tolerance)
+        photo = cv2.imread(str(images / views.names[i]))
+        quality[k], pixel, nearest = visible(views, i, masks[i], photo, world, normals, texels, tolerance)
+        depths.append(nearest)
         # Compare views on blurred photos, which tolerates small misalignment.
-        photo = cv2.GaussianBlur(cv2.imread(str(images / views.names[i])), (0, 0), 3)
         seen = quality[k] > 0
-        colours[k, seen] = sample(photo, pixel[seen])
+        colours[k, seen] = sample(cv2.GaussianBlur(photo, (0, 0), 3), pixel[seen])
     gains = balance(colours, quality)
     share = choose_views(quality, links)
     known = quality.max(axis=0) > 0
@@ -284,10 +298,22 @@ def bake(views, images, masks, used, frame, vertices, faces, edge):
         at = np.flatnonzero(amount > 1e-3)
         if len(at):
             photo = cv2.imread(str(images / views.names[i]))
-            colour[at] += amount[at, None] * gains[k] * sample(photo, views.project(i, texels[at])[0])
+            mask = masks[i]
+            pixel, depth = views.project(i, texels[at])
+            bounds = min(mask.shape[0], photo.shape[0]), min(mask.shape[1], photo.shape[1])
+            within = photo_pixels(pixel, depth, bounds)
+            at, pixel, depth = at[within], pixel[within], depth[within]
+            good = ((depth < depths[k][depth_cells(pixel, mask.shape[1])] + tolerance)
+                    & (sample(safe_mask(mask), pixel)[:, 0] > 127))
+            at = at[good]
+            colour[at] += amount[at, None] * gains[k] * sample(photo, pixel[good])
             total[at] += amount[at]
-    # Where a triangle has unseen corners the diffused colour fades in.
-    colour += (1 - total.clip(0, 1))[:, None] * np.einsum("ni,nij->nj", weight, base[corners])
+    # Fade in diffuse colour without copying three vertex colours per atlas texel at once.
+    del depths
+    for start in range(0, len(total), 65536):
+        part = slice(start, start + 65536)
+        missing = (1 - total[part].clip(0, 1))[:, None]
+        colour[part] += missing * np.einsum("ni,nij->nj", weight[part], base[corners[part]])
     atlas = np.zeros((edge, edge, 3), np.uint8)
     atlas[rows, columns] = colour.clip(0, 255)
     # Fill gutters so mipmaps and JPEG blocks do not pull in black.

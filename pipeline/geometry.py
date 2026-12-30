@@ -119,15 +119,24 @@ def estimate_orbit(views):
 
 
 def arc_degrees(views, centre, up):
-    axes = level_axes(up, views.eyes[0] - centre)
-    side = (views.eyes - centre) @ axes[:, :2]
-    angles = np.sort(np.degrees(np.arctan2(side[:, 1], side[:, 0])))
+    offsets = views.eyes - centre
+    axes = level_axes(up, offsets)
+    side = offsets @ axes[:, :2]
+    seen = np.linalg.norm(side, axis=1) > 1e-9 * np.linalg.norm(offsets, axis=1)
+    if not seen.any():
+        return 0.0
+    angles = np.sort(np.degrees(np.arctan2(side[seen, 1], side[seen, 0])))
     return float(360 - np.max(np.diff(angles, append=angles[0] + 360)))
 
 
-def level_axes(up, towards_viewer):
-    """Columns x, y, z with z up and the first camera on the -y side."""
-    x = np.cross(up, towards_viewer)
+def level_axes(up, offsets):
+    """Columns x, y, z with z up and the first usable camera on the -y side."""
+    side = np.cross(up, offsets)
+    length = np.linalg.norm(side, axis=1)
+    index = 0 if length[0] > 1e-9 * np.linalg.norm(offsets[0]) else length.argmax()
+    x = side[index]
+    if length[index] <= 1e-9 * np.linalg.norm(offsets[index]):
+        x = np.cross(up, np.eye(3)[np.abs(up).argmin()])
     x /= np.linalg.norm(x)
     return np.column_stack([x, np.cross(up, x), up])
 
@@ -201,12 +210,11 @@ def bottom_level(solid):
     return used[np.flatnonzero(lower >= 0.6 * np.median(lower))[0]]
 
 
-def carve(views, masks, centre, up, radius, plane, resolution, tolerance, warnings):
+def carve(views, masks, centre, up, radius, plane, resolution, tolerance, warnings, *, check_plane=True):
     """Soft-vote visual hull. Returns object-frame mesh, its frame and the used views."""
-    if plane:
-        up = plane[0]
-    axes = level_axes(up, views.eyes[0] - centre)
-    ground = (plane[1] - centre @ up) if plane else -1.15 * radius
+    vertical = plane[0] if plane else up
+    axes = level_axes(vertical, views.eyes - centre)
+    ground = (plane[1] - centre @ vertical) if plane else -1.15 * radius
     reach = 1.15 * radius
     step = 2 * reach / 63
     low = np.array([-reach, -reach, ground])
@@ -226,13 +234,30 @@ def carve(views, masks, centre, up, radius, plane, resolution, tolerance, warnin
             break
         used = np.delete(used, missing.argmax())
     solid = main_piece((enough & (average < 0.25)).reshape(shape))[0]
+    del votes, seen, points
+    if plane and check_plane:
+        # Small silhouette fringes at the table cannot justify keeping a deep section.
+        footprint = np.argwhere(solid[:, :, 0] & (average.reshape(shape)[:, :, 0] < tolerance))
+        if len(footprint) >= 50:
+            probe = centre + np.column_stack([
+                low[:2] + footprint * step, np.full(len(footprint), ground - 0.18 * radius)
+            ]) @ axes.T
+            probe = probe.astype(np.float32)
+            outside = np.zeros(len(probe), np.float32)
+            visible = np.zeros(len(probe), int)
+            for i in used:
+                vote, seen = outside_votes(views, i, masks[i], probe)
+                outside += vote
+                visible += seen
+            supported = (visible >= 0.75 * len(used)) & (outside < tolerance * visible)
+            if supported.mean() > 0.5:
+                return carve(views, masks, centre, up, radius, None, resolution, tolerance, warnings)
     base = bottom_level(solid)
     if not plane:
         warnings.append(TILT_WARNING)
     if not plane or base * step > 0.4 * radius:
         low[2] += base * step
         solid[:, :, :base] = False
-    del votes, seen, points
 
     # Fine grid only around the coarse shape, with its first layer on the base.
     filled = np.argwhere(solid)

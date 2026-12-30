@@ -10,9 +10,11 @@ def angles(views, centre, up):
     """Azimuth and elevation of each camera in degrees, and its distance."""
     offset = views.eyes - centre
     distance = np.linalg.norm(offset, axis=1)
-    side = offset @ level_axes(up, offset[0])
+    side = offset @ level_axes(up, offset)
     azimuth = np.degrees(np.arctan2(side[:, 1], side[:, 0]))
-    return azimuth, np.degrees(np.arcsin((side[:, 2] / distance).clip(-1, 1))), distance
+    azimuth[np.linalg.norm(side[:, :2], axis=1) <= 1e-9 * distance] = np.nan
+    elevation = np.degrees(np.arcsin((side[:, 2] / np.maximum(distance, 1e-9)).clip(-1, 1)))
+    return azimuth, elevation, distance
 
 
 def pick_views(views, images, centre, radius, limit):
@@ -21,10 +23,18 @@ def pick_views(views, images, centre, radius, limit):
     Time says little about angle when a hand sets the pace, and a second loop
     should improve the choice instead of doubling the work.
     """
+    if limit <= 0 or len(views.names) <= limit:
+        return np.arange(max(0, min(limit, len(views.names))))
     sharpness, whole, size = [], [], []
     for i, name in enumerate(views.names):
         photo = cv2.imread(str(images / name), cv2.IMREAD_GRAYSCALE)
-        pixel, depth = views.project(i, centre[None].astype(np.float32))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            pixel, depth = views.project(i, centre[None].astype(np.float32))
+        if not np.isfinite(pixel).all() or not np.isfinite(depth[0]) or depth[0] <= 0:
+            sharpness.append(0)
+            whole.append(0)
+            size.append(0)
+            continue
         half = radius * views.focal(i) / depth[0]
         low, high = pixel[0] - half, pixel[0] + half
         x0, y0 = np.maximum(low, 0).astype(int)
@@ -37,34 +47,38 @@ def pick_views(views, images, centre, radius, limit):
         patch = cv2.resize(patch, (256, 256), interpolation=cv2.INTER_AREA)
         sharpness.append(cv2.Laplacian(patch, cv2.CV_32F).var())
     sharpness, whole, size = map(np.array, (sharpness, whole, size))
-    quality = ((sharpness / np.median(sharpness)).clip(0.3, 1.2) * whole ** 2
-               * (size / np.median(size)).clip(0.6, 1.2))
-    if len(views.names) <= limit:
-        return np.arange(len(views.names))
+    quality = ((sharpness / max(1e-6, np.median(sharpness))).clip(0.3, 1.2) * whole ** 2
+               * (size / max(1e-6, np.median(size))).clip(0.6, 1.2))
+    quality[~np.isfinite(quality)] = 0
     rays = views.eyes - centre
-    rays /= np.linalg.norm(rays, axis=1, keepdims=True)
+    rays[~np.isfinite(rays).all(axis=1)] = 0
+    rays /= np.maximum(np.linalg.norm(rays, axis=1, keepdims=True), 1e-9)
     apart = np.degrees(np.arccos((rays @ rays.T).clip(-1, 1)))
     chosen = [int(quality.argmax())]
     while len(chosen) < limit:
         gain = apart[:, chosen].min(axis=1) * quality
+        gain[chosen] = -1
         chosen.append(int(gain.argmax()))
     return np.sort(chosen)
 
 
-def describe(views, sizes, frame, vertices, iou, kind, registered, *, video_quality=None):
+def describe(views, sizes, frame, vertices, iou, kind, registered, *, video_quality=None, used=None):
     """The `capture` block of metrics.json."""
     axes, origin = frame
     middle = (vertices.min(axis=0) + vertices.max(axis=0)) / 2 @ axes.T + origin
     azimuth, elevation, distance = angles(views, middle, axes[:, 2])
     # Distance travelled, since people also turn back halfway.
-    turns = np.abs(np.diff(np.unwrap(np.radians(azimuth)))).sum() / (2 * np.pi)
+    turns = np.abs(np.diff(np.unwrap(np.radians(azimuth[np.isfinite(azimuth)])))).sum() / (2 * np.pi)
     world = (vertices @ axes.T + origin).astype(np.float32)
     cropped = []
     for i, (width, height) in enumerate(sizes):
         pixel, _ = views.project(i, world)
         cropped.append(np.mean(((pixel < 0) | (pixel > (width - 1, height - 1))).any(axis=1)) > 0.01)
+    recorded_arc = round(arc_degrees(views, middle, axes[:, 2]), 1)
+    used_arc = round(arc_degrees(used, middle, axes[:, 2]), 1) if used is not None else recorded_arc
     result = {
-        "arc_deg": round(arc_degrees(views, middle, axes[:, 2]), 1),
+        "arc_deg": recorded_arc,
+        "used_arc_deg": used_arc,
         "loops": round(float(turns), 1) if kind == "video" else None,
         "distance_cv": round(float(distance.std() / distance.mean()), 3),
         "elevation_min": round(float(elevation.min()), 1),
@@ -73,7 +87,7 @@ def describe(views, sizes, frame, vertices, iou, kind, registered, *, video_qual
         "tips": [],
     }
     tips = result["tips"]
-    if result["arc_deg"] < 300:
+    if used_arc < 300:
         tips.append("Lain kali kelilingi benda sampai kembali ke titik awal supaya semua sisi terlihat.")
     # The rest only matters when the shape or the camera path really suffered.
     if video_quality and video_quality.frequent_blur:

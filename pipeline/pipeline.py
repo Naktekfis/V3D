@@ -29,7 +29,7 @@ from poses import solve_poses
 from texture import bake
 
 FEW_POSES = "Hanya {} dari {} bingkai yang posisinya terbaca, jadi bentuk bisa kurang tepat."
-ARC_WARNING = "Kamera hanya mengelilingi benda sekitar {:.0f} derajat. Sisi yang tidak terekam hanya perkiraan."
+ARC_WARNING = "Bingkai pembentuk model hanya mencakup sekitar {:.0f} derajat. Sisi yang tidak terekam hanya perkiraan."
 FEW_MASKS = "{} dari {} bingkai diabaikan karena garis tepi bendanya tidak cocok dengan yang lain."
 
 
@@ -166,7 +166,8 @@ def reconstruct_capture(kind, source, preset, work):
         plane = (UP, 0.0) if mat else support_plane(views.points, centre, up, radius)
         # Poses from a mat are exact enough to believe a silhouette that few views share.
         vertices, faces, frame, used, step = carve(
-            views, masks, centre, up, radius, plane, settings.resolution, 0.05 if mat else 0.07, warnings)
+            views, masks, centre, up, radius, plane, settings.resolution,
+            0.05 if mat else 0.07, warnings, check_plane=not mat)
         if len(used) < len(masks):
             warnings.append(FEW_MASKS.format(len(masks) - len(used), len(masks)))
         vertices, faces = build_mesh(vertices, faces, step, settings.triangles)
@@ -181,9 +182,9 @@ def reconstruct_capture(kind, source, preset, work):
         triangles, points = export_model(work / "model.glb", vertices, faces, uv, atlas, settings, compromises)
         sizes = [cv2.imread(str(images / name)).shape[1::-1] for name in everything.names]
         capture = describe(everything, sizes, frame, vertices, iou, kind, registered / count,
-                           video_quality=video_quality)
-        if capture["arc_deg"] < 300:
-            warnings.append(ARC_WARNING.format(capture["arc_deg"]))
+                           video_quality=video_quality, used=views.subset(used))
+        if capture["used_arc_deg"] < 300:
+            warnings.append(ARC_WARNING.format(capture["used_arc_deg"]))
     return {
         "frames_used": count, "frames_registered": registered, "views_used": len(used),
         "reproj_error_px": round(everything.error, 3), "triangles": triangles, "vertices": points,

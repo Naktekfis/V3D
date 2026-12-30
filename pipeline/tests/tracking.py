@@ -3,15 +3,20 @@
 Pass mat names to run only those. Needs no Docker, COLMAP or real footage.
 """
 
+import sqlite3
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import mat
+import poses
+from frames import CaptureError
 from mat import MATS, find_tags, mat_poses
 from make_mat import FAMILY, PAGE, SQUARES
 
@@ -109,8 +114,82 @@ def test_no_mat():
         assert mat_poses(work, COUNT) is None
 
 
+def test_empty_features():
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("""
+            CREATE TABLE images (image_id INTEGER, name TEXT);
+            CREATE TABLE keypoints (image_id INTEGER, rows INTEGER, cols INTEGER, data BLOB);
+            CREATE TABLE descriptors (image_id INTEGER, rows INTEGER, data BLOB);
+            INSERT INTO images VALUES (1, 'empty.jpg'), (2, 'usable.jpg');
+            INSERT INTO keypoints VALUES (1, 0, 6, NULL);
+            INSERT INTO descriptors VALUES (1, 0, NULL);
+        """)
+        keypoint = np.array([0, 0, 1, 0, 0, 1], np.float32)
+        db.execute("INSERT INTO keypoints VALUES (2, 1, 6, ?)", (keypoint.tobytes(),))
+        db.execute("INSERT INTO descriptors VALUES (2, 1, ?)", (bytes([1] * 128),))
+        with patch.object(poses.sqlite3, "connect", return_value=db), patch.object(poses, "command") as command:
+            (name, descriptors), = poses.strongest_features(Path("features.sqlite"))
+            assert name == "usable.jpg" and descriptors.shape == (1, 128)
+            assert np.isclose(np.linalg.norm(descriptors), 1)
+            db.execute("DELETE FROM descriptors WHERE image_id = 2")
+            try:
+                poses.solve_poses(Path("."), "video", 8, SimpleNamespace(threads=1, edge=640, features=100))
+            except CaptureError as exc:
+                assert exc.code == "no_poses", exc
+            else:
+                raise AssertionError("Expected no_poses for an empty feature set")
+            assert command.call_count == 1
+
+
+def test_likely_pairs():
+    def reference(features, ordered, partners):
+        count = len(features)
+        alike = np.zeros((count, count), int)
+        for i in range(count):
+            for j in range(i + 1, count):
+                if min(len(features[i]), len(features[j])) < 2:
+                    continue
+                scores = features[i] @ features[j].T
+                match = scores.argmax(axis=1)
+                second = np.partition(scores, -2, axis=1)[:, -2]
+                mutual = scores.argmax(axis=0)[match] == np.arange(len(match))
+                distance = np.sqrt(np.maximum(0, 2 - 2 * scores.max(axis=1)))
+                good = mutual & (distance < 0.85 * np.sqrt(np.maximum(0, 2 - 2 * second)))
+                alike[i, j] = alike[j, i] = good.sum()
+        pairs = set()
+        for i in range(count):
+            best = [j for j in np.argsort(-alike[i], kind="stable")[:partners] if alike[i, j] >= 4]
+            near = range(i + 1, min(i + 4, count)) if ordered else ()
+            pairs.update((min(i, int(j)), max(i, int(j))) for j in [*best, *near] if j != i)
+        return sorted(pairs)
+
+    rng = np.random.default_rng(7)
+    groups = rng.normal(size=(4, 24, 128)).astype(np.float32)
+    features = []
+    for i in range(12):
+        values = groups[i % 4] + rng.normal(0, .05, (24, 128)).astype(np.float32)
+        if i % 3 == 0:
+            values[1:4] = values[0]
+        features.append(values / np.linalg.norm(values, axis=1, keepdims=True))
+    features.extend([features[0][:0], features[0][:1], features[0]])
+    for ordered in (False, True):
+        for partners in (1, 8):
+            expected = reference(features, ordered, partners)
+            assert (0, 4) in expected
+            assert poses.likely_pairs(features, ordered, partners) == expected
+            with patch.object(np, "partition", side_effect=AssertionError("Partitioned all score rows")):
+                assert poses.likely_pairs(features, ordered, partners) == expected
+
+
 if __name__ == "__main__":
-    for name in sys.argv[1:] or MATS:
-        test_mat(name)
-    test_no_mat()
+    cases = sys.argv[1:]
+    if not cases or "empty-features" in cases:
+        test_empty_features()
+    if not cases or "pairs" in cases:
+        test_likely_pairs()
+    for name in cases or MATS:
+        if name not in ("empty-features", "pairs"):
+            test_mat(name)
+    if not cases:
+        test_no_mat()
     print("ok")

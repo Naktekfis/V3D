@@ -98,7 +98,7 @@ def compare(source, work, baseline, rotate=False):
     return f"{len(selected)} bingkai, ukuran {selected[0].shape[1::-1]}"
 
 
-def quality(source, out, arc, advice, check_frames=None):
+def quality(source, out, arc, advice, check_frames=None, *, first_half=False):
     settings = pipeline.configure("preview")
     settings.resolution, settings.atlas, settings.views = 72, 256, 16
 
@@ -115,7 +115,13 @@ def quality(source, out, arc, advice, check_frames=None):
         return views, rendered, None
 
     masks_by_name = {}
-    with (patch.object(pipeline, "configure", return_value=settings),
+    def pick(views, *args):
+        pool = views.subset(np.arange(len(views.names) // 2)) if first_half else views
+        return pick_views(pool, *args)
+
+    pick_views = pipeline.pick_views
+    with (patch.object(pipeline, "pick_views", side_effect=pick),
+          patch.object(pipeline, "configure", return_value=settings),
           patch.object(pipeline, "mat_poses", side_effect=known_poses),
           patch.object(pipeline, "Segmenter"),
           patch.object(pipeline, "locate", side_effect=lambda views, images, segment, centre: (centre, 1.05, None)),
@@ -127,13 +133,18 @@ def quality(source, out, arc, advice, check_frames=None):
     assert len(vertices) and len(faces), "GLB kosong"
     metrics = json.loads((out / "metrics.json").read_text())
     tips = metrics["capture"]["tips"]
+    if first_half:
+        assert metrics["arc_deg"] > 340, metrics["arc_deg"]
+        used = metrics["capture"].get("used_arc_deg", metrics["arc_deg"])
+        assert 155 < used < 180, used
+        assert any(f"{used:.0f} derajat" in warning for warning in metrics["warnings"]), metrics["warnings"]
     if arc == 90:
         assert 75 < metrics["arc_deg"] < 105, f"cakupan {metrics['arc_deg']}°"
     if advice:
         assert len(tips) == 1 and all(text in tips[0].lower() for text in advice), tips
     else:
         assert not tips, tips
-    if arc == 90:
+    if arc == 90 or first_half:
         assert any("sisi yang tidak terekam" in warning.lower() for warning in metrics["warnings"])
     return f"GLB, {metrics['frames_used']} bingkai, {tips[0] if tips else 'tanpa saran'}"
 
@@ -210,6 +221,20 @@ def main(work):
         write_video(path, draw(4, "still"))
         return reject(path, work / "still", ("too_few_views", "no_poses"), "kelilingi")
 
+    def featureless_opening():
+        path = work / "opening.mp4"
+        opening = np.zeros((HEIGHT, WIDTH, 3), np.uint8)
+        opening[:, WIDTH // 2:] = 255
+        score, gray = frames.describe(opening)
+        features = frames.track(gray)
+        assert score >= frames.MIN_SHARPNESS and (features is None or len(features) < frames.MIN_TRACKS)
+        write_video(path, [opening] * FPS + list(draw(4, "normal")))
+        selected = select(path, work / "opening")
+        assert len(selected) >= 30, len(selected)
+        features = frames.track(frames.describe(selected[0])[1])
+        assert features is not None and len(features) >= frames.MIN_TRACKS
+        return f"{len(selected)} bingkai terpilih"
+
     def remux(name, *args):
         path = work / f"{name}.mp4"
         ffmpeg("-i", baseline_path, *args, path)
@@ -219,6 +244,8 @@ def main(work):
     tests = [
         ("pendek 1 detik", lambda: rejected_video("one", 1, "too_few_views", "rekam ulang", "sedikitnya dua detik", "mengelilingi benda")),
         ("pendek 4 detik", short_control),
+        ("busur bingkai terpakai", lambda: quality(
+            baseline_path, work / "used-arc", 360, ("kelilingi",), first_half=True)),
         ("gelap", lambda: quality_video("dark", ("tambah", "cahaya ruangan"))),
         ("sangat buram", lambda: rejected_video("blur", 4, "too_blurry", "rekam ulang", "cahaya cukup", "fokus terkunci", "gerakan pelan")),
         ("sebagian buram", lambda: quality_video("partial", ("lebih pelan", "kunci fokus"), sharp_half)),
@@ -226,6 +253,7 @@ def main(work):
         ("ruang dengan cahaya malam normal", lambda: quality_video("evening")),
         ("rekaman tangan dengan sesekali buram", lambda: quality_video("handheld")),
         ("kamera diam", still),
+        ("pembuka tanpa fitur", featureless_opening),
         ("seperempat putaran", lambda: quarter(work / "quarter.mp4", work / "quarter")),
         ("MP4 terpotong", lambda: invalid("truncated", baseline_path.read_bytes()[:baseline_path.stat().st_size // 2])),
         ("berkas kosong", lambda: invalid("empty", b"")),

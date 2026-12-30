@@ -128,6 +128,8 @@ class MainActivity : Activity() {
                 savedInstanceState?.getBoolean("detail") ?: false)
         } else if (savedInstanceState?.getString("page") == "settings") {
             showSettings()
+        } else if (savedInstanceState?.getString("page") == "capture") {
+            openCamera(savedInstanceState.getString("cameraMode") ?: "video")
         } else showHome()
     }
 
@@ -140,6 +142,7 @@ class MainActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("page", page)
         outState.putString("selected", selected)
+        outState.putString("cameraMode", cameraMode)
         outState.putString("name", nameInput?.text?.toString())
         outState.putBoolean("detail", presetInput?.checkedRadioButtonId == DETAIL_PRESET)
         super.onSaveInstanceState(outState)

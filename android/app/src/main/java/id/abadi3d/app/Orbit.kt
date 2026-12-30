@@ -1,6 +1,7 @@
 package id.abadi3d.app
 
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -99,6 +100,17 @@ internal class Orbit {
     }
 }
 
+internal data class GuideCorners(val left: Float, val top: Float, val arm: Float)
+
+internal fun guideCorners(width: Int, height: Int, longSide: Float, landscape: Boolean): GuideCorners {
+    val ratio = if (landscape) longSide else 1 / longSide
+    val wide = min(width.toFloat(), height * ratio)
+    val tall = wide / ratio
+    val shortSide = min(wide, tall)
+    val inset = 0.07f * shortSide
+    return GuideCorners((width - wide) / 2 + inset, (height - tall) / 2 + inset, 0.09f * shortSide)
+}
+
 /** Thin corner marks inside the camera image, to keep the whole object in frame. */
 internal class GuideView(context: Context, private val longSide: Float) : View(context) {
     private val density = resources.displayMetrics.density
@@ -111,13 +123,8 @@ internal class GuideView(context: Context, private val longSide: Float) : View(c
 
     override fun onDraw(canvas: Canvas) {
         // The preview is fitted, not cropped, so the marks follow the image and not the black bars.
-        val ratio = if (width < height) 1 / longSide else longSide
-        val wide = min(width.toFloat(), height * ratio)
-        val tall = wide / ratio
-        val inset = 0.07f * min(wide, tall)
-        val arm = 0.09f * min(wide, tall)
-        val left = (width - wide) / 2 + inset
-        val top = (height - tall) / 2 + inset
+        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val (left, top, arm) = guideCorners(width, height, longSide, landscape)
         val right = width - left
         val bottom = height - top
         for ((x, dx) in listOf(left to arm, right to -arm)) {

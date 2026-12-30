@@ -32,6 +32,21 @@ class OrbitTest {
     }
 
     @Test
+    fun guideFitsPortraitPreviewWhenLargeTextMakesThePaneWide() {
+        val corners = guideCorners(1080, 720, 4f / 3, landscape = false)
+        assertEquals(307.8f, corners.left, 0.1f)
+        assertEquals(37.8f, corners.top, 0.1f)
+        assertEquals(48.6f, corners.arm, 0.1f)
+    }
+
+    @Test
+    fun guideFitsLandscapePreviewEvenInATallPane() {
+        val corners = guideCorners(700, 1000, 16f / 9, landscape = true)
+        assertEquals(27.56f, corners.left, 0.1f)
+        assertEquals(330.69f, corners.top, 0.1f)
+    }
+
+    @Test
     fun matrixHelperMatchesThePhone() {
         assertEquals(90f, cameraHeading(pose(90.0, 30.0))!!, 0.1f)
         assertEquals(30f, cameraPitch(pose(90.0, 30.0)), 0.1f)

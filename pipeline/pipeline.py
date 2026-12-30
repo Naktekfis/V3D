@@ -139,9 +139,14 @@ class Metrics:
 
 
 def size_mm(vertices):
-    """Length and width of the tightest box around the footprint, then the height."""
-    sides = cv2.minAreaRect(vertices[:, :2].astype(np.float32))[1]
-    return [round(float(v), 1) for v in (max(sides), min(sides), np.ptp(vertices[:, 2]))]
+    """Length and width of the footprint as a caliper finds them, then the height."""
+    turn = np.radians(np.arange(0, 180, 0.1))
+    outline = cv2.convexHull(vertices[:, :2].astype(np.float32))[:, 0]
+    across = np.ptp(outline @ [np.cos(turn), np.sin(turn)], axis=0)
+    along = np.roll(across, -len(turn) // 2)
+    # A round part is equally narrow from many sides; the longest of those shows the flat end above it.
+    best = np.argmax(np.where(across <= 1.02 * across.min(), along, 0))
+    return [round(float(v), 1) for v in (along[best], across[best], np.ptp(vertices[:, 2]))]
 
 
 def volume_ml(vertices, faces):

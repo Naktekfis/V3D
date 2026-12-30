@@ -150,6 +150,21 @@ def ideal_convex_hull(sides, count, box):
     return np.asarray(size_mm(vertices)), ConvexHull(vertices).volume / 1000
 
 
+def test_sides():
+    """A tube on a round cap: the box of least area stands at 45 degrees and hides the wide flat end."""
+    around = np.linspace(0, 2 * np.pi, 90, endpoint=False)
+    cap = 25.5 * np.column_stack([np.cos(around), np.sin(around)])
+    seam = np.array([(x, y) for x in (-34, 34) for y in (-1, 1)])
+    box = np.array([(x, y) for x in (-35, 35) for y in (-15, 15)])
+    rng = np.random.default_rng(3)
+    for footprint, sides in ((np.vstack([cap, seam]), (68, 51)), (box, (70, 30)), (cap, (51, 51))):
+        for degrees in range(0, 180, 7):
+            c, s = np.cos(np.radians(degrees)), np.sin(np.radians(degrees))
+            turned = footprint @ [[c, s], [-s, c]] + rng.normal(0, 0.1, footprint.shape)
+            measured = size_mm(np.column_stack([turned, np.linspace(0, 132, len(turned))]))
+            assert np.abs(np.subtract(measured, (*sides, 132))).max() < 1.2, (measured, sides, degrees)
+
+
 def test_object(preset, name, obj):
     settings = configure(preset)
     cv2.setNumThreads(1)
@@ -183,6 +198,7 @@ def test_object(preset, name, obj):
 
 
 if __name__ == "__main__":
+    test_sides()
     cases = [(preset, name, obj) for preset, names in (("preview", MATS), ("fast", MATS[1:]))
              for name in names for obj in sys.argv[1:] or OBJECTS]
     with ProcessPoolExecutor(max_workers=min(6, len(cases))) as workers:

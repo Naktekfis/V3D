@@ -1,6 +1,6 @@
 # System unit. Runs the pipeline natively, so the worker needs no Docker access.
 [Unit]
-Description=Vt3D worker (preview and detail)
+Description=Vt3D worker (all presets)
 After=network-online.target docker.service
 Wants=network-online.target
 
@@ -8,7 +8,7 @@ Wants=network-online.target
 Type=simple
 User=tpt
 EnvironmentFile=/home/tpt/vt3d/server/private/worker.env
-ExecStart=/usr/bin/python3 -B /home/tpt/vt3d/server/worker.py --presets preview detail --pipeline /home/tpt/vt3d/pipeline/run-jetson.sh --work-dir /home/tpt/vt3d/server/private/work
+ExecStart=/usr/bin/python3 -B /home/tpt/vt3d/server/worker.py --presets fast preview detail --pipeline /home/tpt/vt3d/pipeline/run-jetson.sh --work-dir /home/tpt/vt3d/server/private/work
 Restart=always
 RestartSec=15
 Nice=10

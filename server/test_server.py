@@ -392,10 +392,11 @@ class TestServer(unittest.TestCase):
         self.start()
         detail = self.job("detail", b"d", "detail")
         preview = self.job("preview", b"p")
-        with concurrent.futures.ThreadPoolExecutor(3) as pool:
-            claims = list(pool.map(lambda p: self.claim(p), ["preview", "detail", "preview"]))
-        self.assertEqual(sorted(row[0] for row in claims), [200, 200, 204])
-        self.assertEqual({row[1]["id"] for row in claims if row[0] == 200}, {detail, preview})
+        fast = self.job("fast", b"f", "fast")
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            claims = list(pool.map(lambda p: self.claim(p), ["preview", "detail", "preview", "fast"]))
+        self.assertEqual(sorted(row[0] for row in claims), [200, 200, 200, 204])
+        self.assertEqual({row[1]["id"] for row in claims if row[0] == 200}, {detail, preview, fast})
         first = next(row[1] for row in claims if row[0] == 200 and row[1]["id"] == preview)
         self.assertEqual(self.req("DELETE", f"/jobs/{preview}")[0], 409)
         self.assertEqual(self.call(first, "PUT", "results/model.glb", GLB)[0], 200)

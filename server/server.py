@@ -24,7 +24,7 @@ CHUNK = 4 * MIB
 STAGES = {"frames", "poses", "masks", "mesh", "texture", "export"}
 PERMANENT = {"bad_input", "too_blurry", "too_few_views", "no_poses", "no_object"}
 RESULTS = {"model.glb", "metrics.json"}
-MODEL_LIMIT = {"preview": 4 * MIB, "detail": 10 * MIB}
+MODEL_LIMIT = {"fast": 4 * MIB, "preview": 4 * MIB, "detail": 10 * MIB}
 PUMP = 64 * 1024
 DRAIN = 16 * MIB
 OWNER = "owner"
@@ -375,7 +375,7 @@ class Store:
     def claim(self, body):
         presets = body.get("presets")
         if (not isinstance(presets, list) or not presets
-                or any(p not in ("preview", "detail") for p in presets)):
+                or any(p not in MODEL_LIMIT for p in presets)):
             raise bad("Expected a list of supported presets")
         with self.lock:
             self.maintain()

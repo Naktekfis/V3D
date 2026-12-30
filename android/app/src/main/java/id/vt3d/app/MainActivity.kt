@@ -1341,6 +1341,7 @@ class MainActivity : Activity() {
         const val STEPS = 7
         const val SWAP = 2500L
         const val WINDOW_CONFIGURATION = 0x20000000 // hidden CONFIG_WINDOW_CONFIGURATION, set on every rotation
-        val pending = setOf("waiting", "waiting_turn", "waiting_network", "waiting_server", "server_error", "queued", "running")
+        // Not "waiting_turn": the finished upload wakes it, and replacing it here could cancel its start.
+        val pending = setOf("waiting", "waiting_network", "waiting_server", "server_error", "queued", "running")
     }
 }

@@ -78,6 +78,7 @@ class LoadingTest {
         assertEquals("Gagal, rekam ulang", cardLine(item("failed"), false))
         assertEquals("Antre nomor 3", cardLine(item("queued", 2), false))
         assertEquals("Menunggu giliran", cardLine(item("queued"), false))
+        assertEquals("Menunggu kiriman sebelumnya", cardLine(item("waiting_turn"), false))
     }
 
     @Test

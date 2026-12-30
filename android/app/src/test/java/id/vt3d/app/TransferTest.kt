@@ -3,6 +3,7 @@ package id.vt3d.app
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -16,6 +17,44 @@ import javax.net.ssl.SSLHandshakeException
 class TransferTest {
     @get:Rule
     val temporaryFolder = TemporaryFolder()
+
+    @Test
+    fun nextUploadIsTheOldestWaitingTurn() {
+        val oldest = uploadItem("oldest", 10, "waiting_turn")
+        val items = listOf(
+            uploadItem("newer", 20, "waiting_turn"),
+            uploadItem("blocked", 1, "blocked"),
+            uploadItem("server-full", 2, "server_full"),
+            uploadItem("device-full", 3, "device_full"),
+            uploadItem("offline", 4, "waiting_network"),
+            uploadItem("deleting", 5, "waiting_turn").copy(deleting = true),
+            uploadItem("released", 6, "waiting_turn"),
+            oldest
+        )
+        assertEquals(oldest, nextUpload(items, "released"))
+        assertNull(nextUpload(items.drop(1).dropLast(1), "released"))
+        assertNull(nextUpload(emptyList(), "released"))
+    }
+
+    @Test
+    fun uploadSlotIsReleasedAndWakesTheNextItemAfterAnException() {
+        val slot = UploadSlot()
+        var released = 0
+        assertThrows(IOException::class.java) {
+            slot.tryRun({ released++ }) {
+                assertFalse(slot.tryRun({ error("A busy slot cannot release") }) {
+                    error("A busy slot cannot send")
+                })
+                throw IOException("Upload failed")
+            }
+        }
+        assertEquals(1, released)
+        assertTrue(slot.tryRun({ released++ }) {})
+        assertEquals(2, released)
+    }
+
+    private fun uploadItem(id: String, created: Long, state: String) =
+        Item(id, "Gelas", "video", "detail", listOf(100), created, state = state)
 
     @Test
     fun resumeAllowsChunkBoundariesAndFinalOffset() {

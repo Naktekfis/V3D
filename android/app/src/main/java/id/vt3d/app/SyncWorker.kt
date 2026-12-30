@@ -27,6 +27,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLHandshakeException
 
@@ -67,7 +68,7 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
                     reply.getInt("chunk_bytes") != CHUNK_BYTES) throw InvalidResponse()
                 val offset = checkedOffset(reply.getLong("offset"), item.total)
                 item = store.change(id) {
-                    it.copy(remoteId = remote, offset = offset, state = "uploading", message = "")
+                    it.copy(remoteId = remote, offset = offset)
                 } ?: return Result.success()
             }
             val path = "/jobs/${item.remoteId}"
@@ -80,21 +81,32 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
                     return Result.success()
                 }
                 var offset = checkedOffset(remote.getLong("offset"), item.total)
-                var corrections = 0
-                while (offset < item.total) {
-                    if (!canContinue(deadline, settings)) {
-                        if (!isStopped && permittedNetwork(applicationContext, settings.mobile) == null) {
-                            throw WaitingForNetwork()
+                if (offset < item.total) {
+                    // WorkManager can finish a newer object's preflight before an older one's.
+                    val earlier = store.all().any {
+                        !it.deleting && it.created < item.created && (it.state == "waiting" || it.state == "waiting_turn")
+                    }
+                    if (earlier || !uplink.tryRun({ wakeNextUpload(id, offset == item.total) }) {
+                        var corrections = 0
+                        while (offset < item.total) {
+                            if (!canContinue(deadline, settings)) {
+                                if (!isStopped && permittedNetwork(applicationContext, settings.mobile) == null) {
+                                    throw WaitingForNetwork()
+                                }
+                                return Result.retry()
+                            }
+                            if (store.item(id)?.deleting != false) return Result.retry()
+                            mark(item, "uploading", offset = offset)
+                            val length = minOf(CHUNK_BYTES.toLong(), item.total - offset).toInt()
+                            val next = checkedOffset(server.upload(item.remoteId, offset, item.total,
+                                readChunk(source, item.sizes, offset, length)), item.total)
+                            if (next != offset + length && ++corrections > 4) throw InvalidResponse()
+                            offset = next
                         }
+                    }) {
+                        mark(item, "waiting_turn", offset = offset)
                         return Result.retry()
                     }
-                    if (store.item(id)?.deleting != false) return Result.retry()
-                    mark(item, "uploading", offset = offset)
-                    val length = minOf(CHUNK_BYTES.toLong(), item.total - offset).toInt()
-                    val next = checkedOffset(server.upload(item.remoteId, offset, item.total,
-                        readChunk(source, item.sizes, offset, length)), item.total)
-                    if (next != offset + length && ++corrections > 4) throw InvalidResponse()
-                    offset = next
                 }
                 mark(item, "queued", offset = item.total)
                 remote = server.json(path)
@@ -148,6 +160,13 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
         !isStopped && SystemClock.elapsedRealtime() < deadline &&
             Settings.read(applicationContext) == settings &&
             permittedNetwork(applicationContext, settings.mobile) != null
+
+    private fun wakeNextUpload(id: String, completed: Boolean) {
+        val next = nextUpload(store.all(), id) ?: return
+        // Replacing work resets its backoff, so keep a delay after an interrupted upload.
+        schedule(applicationContext, next.id, replace = true,
+            initialDelaySeconds = if (completed) 0 else RETRY_SECONDS)
+    }
 
     private fun deleteRemote(server: Server, path: String, item: Item): Result {
         try {
@@ -232,14 +251,16 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
 
     companion object {
         private val locks = ConcurrentHashMap<String, Any>()
+        private val uplink = UploadSlot()
 
-        internal fun schedule(context: Context, id: String, replace: Boolean = false) {
+        internal fun schedule(context: Context, id: String, replace: Boolean = false, initialDelaySeconds: Long = 0) {
             val settings = Settings.read(context)
             val constraint = if (settings.mobile) NetworkType.CONNECTED else NetworkType.UNMETERED
             val work = OneTimeWorkRequest.Builder(SyncWorker::class.java)
                 .setInputData(workDataOf("id" to id))
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(constraint).build())
-                .setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.SECONDS)
+                .setBackoffCriteria(BackoffPolicy.LINEAR, RETRY_SECONDS, TimeUnit.SECONDS)
+                .setInitialDelay(initialDelaySeconds, TimeUnit.SECONDS)
                 .build()
             val policy = if (replace) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
             WorkManager.getInstance(context).enqueueUniqueWork("object-$id", policy, work)
@@ -248,7 +269,28 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
 }
 
 private const val CHUNK_BYTES = 4 * 1024 * 1024
+private const val RETRY_SECONDS = 15L
 private class StorageFull : IOException()
+
+internal fun nextUpload(items: List<Item>, releasedId: String): Item? =
+    items.asSequence()
+        .filter { it.state == "waiting_turn" && !it.deleting && it.id != releasedId }
+        .minByOrNull(Item::created)
+
+internal class UploadSlot {
+    private val permit = Semaphore(1)
+
+    inline fun tryRun(onRelease: () -> Unit, upload: () -> Unit): Boolean {
+        if (!permit.tryAcquire()) return false
+        try {
+            upload()
+        } finally {
+            permit.release()
+            onRelease()
+        }
+        return true
+    }
+}
 
 internal fun checkedOffset(offset: Long, total: Long): Long {
     if (offset !in 0..total || (offset != total && offset % CHUNK_BYTES != 0L)) throw InvalidResponse()

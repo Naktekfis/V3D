@@ -110,7 +110,7 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
         store.all().filter {
             it.deleting || it.state !in listOf("ready", "failed")
-        }.forEach { SyncWorker.schedule(this, it.id) }
+        }.sortedBy(Item::created).forEach { SyncWorker.schedule(this, it.id) }
 
         val target = intent.getStringExtra("openModel") ?: savedInstanceState?.getString("selected")
         val draft = usableDraft()
@@ -576,7 +576,9 @@ class MainActivity : Activity() {
         var picture = ""
         return card to { now ->
             val ready = now.state == "ready" && !now.deleting && validModel(now)
-            val words = cardLine(now, ready)
+            val words = if (!now.deleting && now.state == "waiting_turn" &&
+                permittedNetwork(this, Settings.read(this).mobile) == null
+            ) notConnected.first else cardLine(now, ready)
             if (line.text.toString() != words) {
                 line.text = words
                 card.contentDescription = "${now.name}, $words"
@@ -960,6 +962,8 @@ class MainActivity : Activity() {
             item.state == "blocked" || item.state == "unconfigured" ->
                 notAllowed
             offline && permittedNetwork(this, settings.mobile) == null -> withoutNetwork(settings.mobile)
+            item.state == "waiting_turn" -> "Menunggu giliran dikirim" to
+                "Video sebelumnya masih dikirim. Yang ini menyusul sendiri."
             item.state == "uploading" -> "Mengirim rekaman" to
                 "${item.offset * 100 / item.total.coerceAtLeast(1)}% dari ${size(item.total)}"
             offline -> notConnected
@@ -1337,6 +1341,6 @@ class MainActivity : Activity() {
         const val STEPS = 7
         const val SWAP = 2500L
         const val WINDOW_CONFIGURATION = 0x20000000 // hidden CONFIG_WINDOW_CONFIGURATION, set on every rotation
-        val pending = setOf("waiting", "waiting_network", "waiting_server", "server_error", "queued", "running")
+        val pending = setOf("waiting", "waiting_turn", "waiting_network", "waiting_server", "server_error", "queued", "running")
     }
 }

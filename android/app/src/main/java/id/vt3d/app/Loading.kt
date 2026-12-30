@@ -58,6 +58,7 @@ internal fun cardLine(item: Item, modelReady: Boolean) = if (item.deleting) "Sed
         else -> "Sedang dibuat"
     }
     "uploading" -> if (item.total > 0) "Mengirim ${item.offset * 100 / item.total}%" else "Mengirim"
+    "waiting_turn" -> "Menunggu kiriman sebelumnya"
     "downloading" -> "Mengunduh model"
     "failed" -> "Gagal, rekam ulang"
     "blocked", "unconfigured" -> "Belum bisa dikirim"

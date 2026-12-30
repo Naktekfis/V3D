@@ -139,7 +139,8 @@ internal class Server(private val context: Context, private val settings: Settin
                 connection.setHostnameVerifier { _, _ -> true }
                 connection.instanceFollowRedirects = false
                 connection.requestMethod = method
-                connection.connectTimeout = 2_500
+                // The first address only answers at home; mobile data needs longer to reach the public one.
+                connection.connectTimeout = if (host == hosts.first()) 2_500 else 8_000
                 connection.readTimeout = 30_000
                 connection.setRequestProperty("Authorization", "Bearer ${settings.token}")
                 connection.setRequestProperty("Accept-Encoding", "identity")

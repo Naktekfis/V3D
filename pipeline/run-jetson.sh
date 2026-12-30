@@ -14,6 +14,10 @@ for path in /dev/nvmap /dev/nvhost-*; do
     [ ! -e "$path" ] || set -- --dev-bind "$path" "$path" "$@"
 done
 # masks.py falls back to the CPU when the GPU files are missing; build steps are in gpu_segment.cpp.
+# Use a regular file because a directory fd passed into bwrap could escape through "..".
+[ -f "$H/models/isnet-general-use.onnx" ] || exit 1
+exec 9<"$H/models/isnet-general-use.onnx"
+flock 9
 exec env -i HOME=/tmp LANG=C.UTF-8 PATH="$H/bundle/bin:/usr/bin:/bin" \
     QT_QPA_PLATFORM=offscreen PYTHONDONTWRITEBYTECODE=1 \
     VT3D_MODEL="$H/models/isnet-general-use.onnx" VT3D_GPU="$H/gpu/gpu_segment:$H/gpu/isnet-1024.engine" \

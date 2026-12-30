@@ -26,10 +26,10 @@ PERMANENT = {"bad_input", "too_blurry", "too_few_views", "no_poses", "no_object"
 RESULTS = {"model.glb", "metrics.json"}
 MODEL_LIMIT = {"fast": 4 * MIB, "preview": 4 * MIB, "detail": 10 * MIB}
 PUMP = 64 * 1024
+CHUNK_WAIT = 15  # Seconds for a free chunk slot; the phone gives up on a reply after 30.
 DRAIN = 16 * MIB
 OWNER = "owner"
 DAY = 24 * 3600
-GUEST_UNFINISHED = 2
 GUEST_DAILY = 10
 # A phone can register again, so these two bound what strangers can use up in a day.
 ALL_GUESTS_DAILY = 40
@@ -91,7 +91,7 @@ class Store:
         self.root.mkdir(mode=0o700, exist_ok=True)
         sync_dir(args.data)
         self.lock = threading.RLock()
-        self.chunk_slots = threading.BoundedSemaphore(3)  # Bounds chunk memory.
+        self.chunk_slots = threading.BoundedSemaphore(8)  # Bounds chunk memory.
         self.owner_chunks = threading.BoundedSemaphore(1)  # Slow guests cannot hold this one.
         self.reserved = 0
         self.source_hashes = {}
@@ -132,7 +132,15 @@ class Store:
             if legacy:
                 self.db.execute("INSERT INTO jobs SELECT *, ? FROM legacy_jobs", (OWNER,))
                 self.db.execute("DROP TABLE legacy_jobs")
-            self.db.execute("CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(state, created, id)")
+            if "arrived" not in columns:
+                self.db.execute("ALTER TABLE jobs ADD COLUMN arrived REAL")
+                self.db.execute("DROP INDEX IF EXISTS jobs_queue")
+            # Also covers uploads finished while an older server was running.
+            self.db.execute("""
+                UPDATE jobs SET arrived=CASE WHEN state='queued' AND attempts=0 THEN updated ELSE created END
+                WHERE arrived IS NULL AND state!='uploading'
+            """)
+            self.db.execute("CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(state, arrived, id)")
         sync_dir(args.data)
         self.recover()
 
@@ -294,8 +302,8 @@ class Store:
         if job["state"] == "queued":
             result["ahead"] = self.db.execute("""
                 SELECT (SELECT COUNT(*) FROM jobs WHERE state='running')
-                     + (SELECT COUNT(*) FROM jobs WHERE state='queued' AND (created,id)<(?,?))
-            """, (job["created"], job["id"])).fetchone()[0]
+                     + (SELECT COUNT(*) FROM jobs WHERE state='queued' AND (arrived,id)<(?,?))
+            """, (job["arrived"], job["id"])).fetchone()[0]
         return result
 
     def space(self, extra, budget=True, guest=False):
@@ -352,11 +360,6 @@ class Store:
                                            (timestamp - DAY,)).fetchone()[0]
                 if daily >= GUEST_DAILY or everyone >= ALL_GUESTS_DAILY:
                     raise Error(429, "daily_limit", "Daily job limit reached")
-                unfinished = self.db.execute("""
-                    SELECT COUNT(*) FROM jobs WHERE phone=? AND state IN ('uploading','queued','running')
-                """, (phone,)).fetchone()[0]
-                if unfinished >= GUEST_UNFINISHED:
-                    raise Error(429, "unfinished_limit", "Unfinished job limit reached")
             self.space(total, guest=phone != OWNER)
             job_id = secrets.token_hex(16)
             folder = self.root / job_id
@@ -379,7 +382,7 @@ class Store:
             raise bad("Expected a list of supported presets")
         with self.lock:
             self.maintain()
-            jobs = self.db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY created, id")
+            jobs = self.db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY arrived, id")
             job = next((row for row in jobs if json.loads(row["request"])["preset"] in presets),
                        None)
             if job is None:
@@ -420,10 +423,15 @@ class Store:
         checksum = checksum.copy() if checksum is not None else hashlib.sha256()
         checksum.update(data)
         if offset == job["bytes"]:
+            timestamp = now()
             with self.db:
+                # Keep arrival order when the system clock moves backward or repeats a tick.
                 self.db.execute("""
-                    UPDATE jobs SET offset=?, sha256=?, state='queued', updated=? WHERE id=?
-                """, (offset, checksum.hexdigest(), now(), job["id"]))
+                    UPDATE jobs SET offset=?, sha256=?, state='queued', updated=?,
+                        arrived=MAX(?, COALESCE((SELECT MAX(arrived) + 0.000001 FROM jobs
+                                                WHERE state IN ('queued','running')), ?))
+                    WHERE id=?
+                """, (offset, checksum.hexdigest(), timestamp, timestamp, timestamp, job["id"]))
             self.source_hashes.pop(job["id"], None)
         else:
             with self.db:
@@ -508,7 +516,10 @@ class Handler(BaseHTTPRequestHandler):
         expected = self.hash_header("X-Chunk-SHA256")
         with self.store.lock:
             self.store.check_chunk(self.store.job(job_id, phone), start, end, total, length)
-        with self.store.owner_chunks if phone == OWNER else self.store.chunk_slots:
+        slots = self.store.owner_chunks if phone == OWNER else self.store.chunk_slots
+        if not slots.acquire(timeout=CHUNK_WAIT):
+            raise Error(503, "upload_busy", "Upload capacity reached, please try again")
+        try:
             with self.store.lock:
                 self.store.check_phone(phone)
                 self.store.check_chunk(self.store.job(job_id, phone), start, end, total, length)
@@ -522,6 +533,9 @@ class Handler(BaseHTTPRequestHandler):
                 job = self.store.job(job_id, phone)
                 self.store.check_chunk(job, start, end, total, length)
                 offset = self.store.append(job, chunk)
+        finally:
+            chunk = None
+            slots.release()
         self.reply(200, dict(offset=offset))
 
     def download(self, file, source_hash=None):
@@ -870,7 +884,7 @@ def main():
     parser.add_argument("--request-seconds", type=float, default=900)
     parser.add_argument("--store-bytes", type=int, default=12 * (1 << 30))
     parser.add_argument("--free-bytes", type=int, default=10 * (1 << 30))
-    parser.add_argument("--clients", type=int, default=12)
+    parser.add_argument("--clients", type=int, default=32)
     parser.add_argument("--open-registration", action="store_true",
                         help="Let any phone with the app register itself, within daily limits")
     args = parser.parse_args()

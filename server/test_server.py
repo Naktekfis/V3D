@@ -503,6 +503,21 @@ class TestServer(unittest.TestCase):
         self.assertEqual(self.state(job)["state"], "ready")
         self.assertFalse(list((self.root / "work-preview").glob("job-*")))
 
+    def test_restarted_worker_finishes_its_job_before_later_ones(self):
+        self.start("--lease-seconds", "60")
+        first = self.job("first", b"hold")
+        proc = self.launch_worker()
+        wait_for(self.marker.exists)
+        later = self.job("later", b"ok")
+        proc.kill()
+        proc.wait(timeout=5)
+        self.assertEqual(self.launch_worker().wait(timeout=8), 0)
+        self.assertEqual((self.state(first)["state"], self.state(first)["attempts"]), ("ready", 2))
+        self.assertEqual(self.state(later)["state"], "queued")
+        self.assertEqual(self.launch_worker().wait(timeout=8), 0)
+        self.assertEqual(self.state(later)["state"], "ready")
+        self.assertFalse((self.root / "work-preview" / "lease.json").exists())
+
     def test_worker_resume_after_lease_lost(self):
         self.start()
         job = self.job("paused", b"hold")
@@ -551,6 +566,51 @@ class TestServer(unittest.TestCase):
         self.assertEqual(self.call(lease, "POST", "finish")[0], 200)
         self.assertEqual(self.call(lease, "POST", "finish")[0], 200)
         self.assertEqual(self.state(job)["state"], "ready")
+
+    def test_eight_guest_uploads(self):
+        self.start("--open-registration", "--lease-seconds", "30")
+        clients = []
+        total = 2 * CHUNK + 1
+        for i in range(8):
+            status, guest, _ = self.req("POST", "/register", token="")
+            self.assertEqual(status, 201)
+            token = guest["token"]
+            status, job, _ = self.req("POST", "/jobs", dict(
+                key=str(i), name=str(i), type="video", sizes=[total], preset="preview"), token=token)
+            self.assertEqual(status, 201)
+            clients.append((job["id"], token, bytes([i])))
+
+        start_chunk = threading.Barrier(len(clients), timeout=10)
+
+        def upload(job, token, offset, payload):
+            reply = self.req("PUT", f"/jobs/{job}/source", payload, token=token, headers={
+                "Content-Range": f"bytes {offset}-{offset + len(payload) - 1}/{total}",
+                "X-Chunk-SHA256": sha(payload),
+            })
+            self.assertEqual(reply[:2], (200, {"offset": offset + len(payload)}))
+
+        def upload_prefix(client):
+            job, token, value = client
+            for offset in (0, CHUNK):
+                start_chunk.wait()
+                upload(job, token, offset, value * CHUNK)
+
+        with concurrent.futures.ThreadPoolExecutor(len(clients)) as pool:
+            list(pool.map(upload_prefix, clients))
+        for job, token, value in reversed(clients):
+            upload(job, token, 2 * CHUNK, value)
+        lines = Path(f"/proc/{self.proc.pid}/status").read_text().splitlines()
+        peak = int(next(line.split()[1] for line in lines if line.startswith("VmHWM:")))
+        print(f"Eight TLS uploads: server peak RSS {peak} kB", flush=True)
+        self.assertLess(peak, 150 * 1024)
+        for job, _, value in reversed(clients):
+            status, claim, _ = self.claim("preview")
+            self.assertEqual((status, claim["id"]), (200, job))
+            status, source, headers = self.call(claim, "GET", "source")
+            self.assertEqual(status, 200)
+            self.assertEqual(sha(source), sha(value * total))
+            self.assertEqual(headers["X-Content-SHA256"], sha(source))
+        self.assertEqual(self.claim("preview")[0], 204)
 
     @unittest.skipUnless(LARGE, "run with --large for the 1 GiB benchmark")
     def test_upload_1_gib(self):
@@ -629,7 +689,7 @@ class TestAccess(unittest.TestCase):
 
     def test_slow_guest_uploads_do_not_hold_up_the_owner(self):
         self.start()
-        self.store.chunk_slots = None  # Entering it would fail.
+        self.store.chunk_slots = None  # Using it would fail.
         job = "/jobs/" + self.create("mine", self.phone)[1]["id"]
         self.assertEqual(self.upload(job, self.phone)[0], 200)
 
@@ -679,6 +739,60 @@ class TestAccess(unittest.TestCase):
         self.assertEqual(lease["id"], job)
         self.assertEqual(self.req("GET", f"/jobs/{job}/source", token=self.worker,
                                   headers={"X-Lease": lease["lease"]})[:2], (200, b"x"))
+
+    def test_arrival_database_migration(self):
+        db = sqlite3.connect(self.data / "jobs.sqlite")
+        with db:
+            db.executescript("""
+                CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY, key TEXT NOT NULL,
+                    request TEXT NOT NULL, state TEXT NOT NULL,
+                    bytes INTEGER NOT NULL, offset INTEGER NOT NULL DEFAULT 0, sha256 TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    lease TEXT, expires REAL, stage TEXT, outcome TEXT,
+                    error TEXT, message TEXT, created REAL NOT NULL, updated REAL NOT NULL,
+                    phone TEXT NOT NULL, UNIQUE(phone,key)
+                );
+                CREATE INDEX jobs_queue ON jobs(state, created, id);
+            """)
+            for i, state in enumerate(("uploading", "queued", "running", "ready"), 1):
+                folder = self.data / "jobs" / state
+                folder.mkdir(parents=True)
+                (folder / "source").write_bytes(b"x")
+                db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+                    state, state, "{}", state, 2 if i == 1 else 1, 1, sha(b"x"), i,
+                    "lease", 100, "frames", None, None, None, i, i + 10, "phone",
+                ))
+        old = db.execute("SELECT * FROM jobs ORDER BY created").fetchall()
+        db.close()
+
+        for _ in range(2):
+            self.start()
+            db = self.store.db
+            rows = db.execute("SELECT * FROM jobs ORDER BY created").fetchall()
+            self.assertEqual([tuple(row)[:-1] for row in rows], old)
+            self.assertEqual([row["arrived"] for row in rows], [None, 2, 3, 4])
+            for row in rows:
+                self.assertEqual(self.store.source(row).read_bytes(), b"x")
+            index = db.execute("PRAGMA index_info(jobs_queue)")
+            self.assertEqual([row["name"] for row in index], ["state", "arrived", "id"])
+            plan, = db.execute("""
+                EXPLAIN QUERY PLAN SELECT * FROM jobs WHERE state='queued' ORDER BY arrived, id
+            """)
+            self.assertIn("USING INDEX jobs_queue", plan["detail"])
+            # An older server finished this upload: it leaves no arrival time, only its last update.
+            with db:
+                db.execute("UPDATE jobs SET arrived=NULL, attempts=0 WHERE state='queued'")
+            db.close()
+            self.store.instance.close()
+            self.start()
+            db = self.store.db
+            arrived = db.execute("SELECT arrived FROM jobs WHERE state='queued'").fetchone()[0]
+            self.assertEqual(arrived, 12)
+            with db:
+                db.execute("UPDATE jobs SET arrived=2, attempts=2 WHERE state='queued'")
+            db.close()
+            self.store.instance.close()
 
     def test_invitation_lifecycle_and_hashes(self):
         self.start()
@@ -840,13 +954,11 @@ class TestAccess(unittest.TestCase):
         first = self.create("first", guest)[1]["id"]
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
             attempts = list(pool.map(lambda key: self.create(key, guest), ("second", "third")))
-        accepted = next(reply for reply in attempts if reply[0] == 201)
-        limited = next(reply for reply in attempts if reply[0] == 429)
-        self.assertEqual(limited[1]["error"], "unfinished_limit")
+        self.assertEqual([reply[0] for reply in attempts], [201, 201])
         self.assertEqual(self.create("first", guest)[0], 200)
-        for job in (first, accepted[1]["id"]):
+        for job in (first, *(reply[1]["id"] for reply in attempts)):
             self.assertEqual(self.req("DELETE", "/jobs/" + job, token=guest)[0], 204)
-        for n in range(GUEST_DAILY - 2):
+        for n in range(GUEST_DAILY - 3):
             status, job, _ = self.create(str(n), guest)
             self.assertEqual(status, 201)
             self.assertEqual(self.req("DELETE", "/jobs/" + job["id"], token=guest)[0], 204)
@@ -877,6 +989,71 @@ class TestAccess(unittest.TestCase):
         self.finish("/jobs/" + running, claim["lease"])
         self.assertEqual(self.req("DELETE", earlier, token=self.phone)[0], 204)
         self.assertEqual(self.req("GET", later, token=guest)[1]["ahead"], 0)
+
+    def test_fifo_starts_when_upload_completes(self):
+        self.start()
+        a, b = self.guest("A"), self.guest("B")
+        abandoned = "/jobs/" + self.create("abandoned", a)[1]["id"]
+        slow = "/jobs/" + self.create("slow", a)[1]["id"]
+        fast = "/jobs/" + self.create("fast", b)[1]["id"]
+        self.assertEqual(self.upload(fast, b)[0], 200)
+        self.assertEqual(self.req("GET", fast, token=b)[1]["ahead"], 0)
+        self.assertEqual(self.upload(slow, a)[0], 200)
+        self.assertEqual(self.req("GET", fast, token=b)[1]["ahead"], 0)
+        self.assertEqual(self.req("GET", slow, token=a)[1]["ahead"], 1)
+        self.assertEqual(self.store.claim({"presets": ["preview"]})["id"], fast.split("/")[-1])
+        self.assertEqual(self.store.claim({"presets": ["preview"]})["id"], slow.split("/")[-1])
+        self.assertIsNone(self.store.claim({"presets": ["preview"]}))
+        self.assertEqual(self.req("GET", abandoned, token=a)[1]["state"], "uploading")
+
+    def test_retry_and_expired_lease_keep_upload_order(self):
+        self.start()
+        phone = self.guest()
+        late = self.create("registered-first", phone)[1]["id"]
+        early = self.create("registered-last", phone)[1]["id"]
+        path = "/jobs/" + early
+        self.assertEqual(self.upload(path, phone)[0], 200)
+        claim = self.store.claim({"presets": ["preview"]})
+        self.assertEqual(claim["id"], early)
+        self.assertEqual(self.upload("/jobs/" + late, phone)[0], 200)
+        self.assertEqual(self.req("POST", path + "/fail", dict(
+            permanent=False, code="temporary", message="Retry"), token=self.worker,
+            headers={"X-Lease": claim["lease"]})[0], 200)
+        claim = self.store.claim({"presets": ["preview"]})
+        self.assertEqual((claim["id"], claim["attempt"]), (early, 2))
+        with self.store.db:
+            self.store.db.execute("UPDATE jobs SET expires=0 WHERE id=?", (early,))
+        claim = self.store.claim({"presets": ["preview"]})
+        self.assertEqual((claim["id"], claim["attempt"]), (early, 3))
+        self.assertEqual(self.store.claim({"presets": ["preview"]})["id"], late)
+
+    def test_arrival_order_survives_clock_rollback(self):
+        self.start()
+        first = self.create("first", self.phone)[1]["id"]
+        second = self.create("second", self.phone)[1]["id"]
+        with patch("server.now", return_value=100):
+            self.assertEqual(self.upload("/jobs/" + first, self.phone)[0], 200)
+        with patch("server.now", return_value=90):
+            self.assertEqual(self.upload("/jobs/" + second, self.phone)[0], 200)
+        self.assertEqual(self.store.job(first)["arrived"], 100)
+        self.assertGreater(self.store.job(second)["arrived"], 100)
+        self.assertEqual(self.store.claim({"presets": ["preview"]})["id"], first)
+
+    def test_busy_upload_retries_without_advancing_offset(self):
+        self.start()
+        guest = self.guest()
+        job = "/jobs/" + self.create("busy", guest)[1]["id"]
+        self.store.chunk_slots = threading.BoundedSemaphore(1)
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            with self.store.chunk_slots, patch("server.CHUNK_WAIT", 0.1):
+                retry = pool.submit(self.upload, job, guest)
+                self.assertEqual(retry.result(timeout=5)[0], 503)
+            with self.store.chunk_slots:
+                waiting = pool.submit(self.upload, job, guest)
+                time.sleep(0.2)
+                self.assertFalse(waiting.done())
+            self.assertEqual(waiting.result(timeout=5)[0], 200)
+        self.assertEqual(self.req("GET", job, token=guest)[1]["offset"], 1)
 
 
 def local_smoke():

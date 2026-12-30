@@ -4,6 +4,7 @@ import json
 import math
 import os
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Timer
 
@@ -19,6 +20,7 @@ class CaptureError(Exception):
 
 
 MIN_VIEWS = 8
+MIN_SHARPNESS = 18
 # Movement in pixels, at 512 pixels a side, once a new view shares too little to track.
 LOST = 60
 MAX_BYTES = 2 << 30
@@ -31,6 +33,12 @@ NEED_VIEWS = "Kelilingi benda sambil merekam dari dua ketinggian."
 NEED_SHARPNESS = "Rekam ulang dengan cahaya cukup, fokus terkunci, dan gerakan pelan."
 VIDEO_FORMATS = "mov,matroska,webm"
 VIDEO_CODECS = {"h264", "hevc", "vp8", "vp9", "av1", "mpeg4"}
+
+
+@dataclass
+class VideoQuality:
+    low_light: bool = False
+    frequent_blur: bool = False
 
 
 def dimensions(width, height, limit):
@@ -144,7 +152,7 @@ def write_jpeg(path, image):
         raise OSError("Could not write a JPEG frame")
 
 
-def video_candidates(source, scratch, budget, edge, threads, compromises):
+def video_candidates(source, scratch, budget, edge, threads, compromises, video_quality=None):
     width, height, duration = probe_video(source)
     out_w, out_h = dimensions(width, height, edge)
     if max(width, height) > edge:
@@ -164,7 +172,7 @@ def video_candidates(source, scratch, budget, edge, threads, compromises):
     ]
     best = {}
     size = out_w * out_h * 3
-    total = 0
+    total = dark = blurry = 0
     with (scratch / "decoder.log").open("wb") as log, subprocess.Popen(
         options, stdout=subprocess.PIPE, stderr=log
     ) as process:
@@ -177,7 +185,12 @@ def video_candidates(source, scratch, budget, edge, threads, compromises):
                 index = min(bins - 1, int(total * bins / (duration * rate)))
                 total += 1
                 image = np.frombuffer(raw, np.uint8).reshape(out_h, out_w, 3)
-                score, _ = describe(image)
+                score, gray = describe(image)
+                if video_quality is not None:
+                    # Sample across the frame so a dark object alone rarely dominates.
+                    luma = gray[::8, ::8]
+                    dark += np.count_nonzero(luma <= 55) >= 0.75 * luma.size
+                    blurry += score < MIN_SHARPNESS
                 if score > best.get(index, (-1, None))[0]:
                     path = scratch / f"clip{index:04}.jpg"
                     write_jpeg(path, image)
@@ -188,6 +201,9 @@ def video_candidates(source, scratch, budget, edge, threads, compromises):
             timer.cancel()
             if process.poll() is None:
                 process.kill()
+    if video_quality is not None:
+        video_quality.low_light = dark >= 0.75 * total
+        video_quality.frequent_blur = blurry >= 0.40 * total
     return [best[i] for i in sorted(best)], total
 
 
@@ -234,19 +250,19 @@ def photo_candidates(source, scratch, edge, compromises):
     return candidates, len(files)
 
 
-def select_frames(kind, source, work, config, compromises):
+def select_frames(kind, source, work, config, compromises, *, video_quality=None):
     images = work / "images"
     images.mkdir()
     scratch = work / "candidates"
     scratch.mkdir()
     if kind == "video":
         candidates, total = video_candidates(source, scratch, config.frames, config.edge,
-                                              config.threads, compromises)
+                                              config.threads, compromises, video_quality)
     else:
         candidates, total = photo_candidates(source, scratch, config.edge, compromises)
     if total < MIN_VIEWS:
         raise CaptureError("too_few_views", NEED_VIEWS)
-    sharp = [candidate for candidate in candidates if candidate[0] >= 18]
+    sharp = [candidate for candidate in candidates if candidate[0] >= MIN_SHARPNESS]
     if len(sharp) < MIN_VIEWS:
         if len(candidates) < MIN_VIEWS:
             raise CaptureError("too_few_views", NEED_VIEWS)

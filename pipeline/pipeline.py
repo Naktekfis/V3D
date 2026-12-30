@@ -21,7 +21,7 @@ import numpy as np
 
 from capture import describe, pick_views
 from export import export_model
-from frames import BAD_PHOTOS, BAD_VIDEO, CaptureError, select_frames
+from frames import BAD_PHOTOS, BAD_VIDEO, CaptureError, VideoQuality, select_frames
 from geometry import build_mesh, carve, estimate_orbit, silhouette_scores, support_plane
 from masks import Segmenter, locate, segment_views
 from mat import UP, mat_poses
@@ -144,8 +144,9 @@ def reconstruct_capture(kind, source, preset, work):
     warnings, compromises = [], []
     settings = configure(preset)
     metrics = Metrics(work)
+    video_quality = VideoQuality() if kind == "video" else None
     with metrics.stage("frames"):
-        count = select_frames(kind, source, work, settings, compromises)
+        count = select_frames(kind, source, work, settings, compromises, video_quality=video_quality)
     with metrics.stage("poses"):
         # A printed mat gives poses, scale and the ground at once; without one, match features.
         everything, images, mat = mat_poses(work, count) or (*solve_poses(work, kind, count, settings), None)
@@ -179,7 +180,8 @@ def reconstruct_capture(kind, source, preset, work):
     with metrics.stage("export"):
         triangles, points = export_model(work / "model.glb", vertices, faces, uv, atlas, settings, compromises)
         sizes = [cv2.imread(str(images / name)).shape[1::-1] for name in everything.names]
-        capture = describe(everything, sizes, frame, vertices, iou, kind, registered / count)
+        capture = describe(everything, sizes, frame, vertices, iou, kind, registered / count,
+                           video_quality=video_quality)
         if capture["arc_deg"] < 300:
             warnings.append(ARC_WARNING.format(capture["arc_deg"]))
     return {

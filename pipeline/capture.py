@@ -51,7 +51,7 @@ def pick_views(views, images, centre, radius, limit):
     return np.sort(chosen)
 
 
-def describe(views, sizes, frame, vertices, iou, kind, registered):
+def describe(views, sizes, frame, vertices, iou, kind, registered, *, video_quality=None):
     """The `capture` block of metrics.json."""
     axes, origin = frame
     middle = (vertices.min(axis=0) + vertices.max(axis=0)) / 2 @ axes.T + origin
@@ -76,8 +76,12 @@ def describe(views, sizes, frame, vertices, iou, kind, registered):
     if result["arc_deg"] < 300:
         tips.append("Lain kali kelilingi benda sampai kembali ke titik awal supaya semua sisi terlihat.")
     # The rest only matters when the shape or the camera path really suffered.
-    if registered < 0.7:
+    if video_quality and video_quality.frequent_blur:
+        tips.append("Lain kali gerakkan HP lebih pelan dan kunci fokus pada benda.")
+    elif registered < 0.7:
         tips.append("Lain kali gerakkan HP sedikit lebih pelan supaya gambar tetap tajam.")
+    if video_quality and video_quality.low_light:
+        tips.append("Lain kali tambah cahaya ruangan saat merekam.")
     if iou < 0.88 and result["cropped_ratio"] > 0.3:
         tips.append("Lain kali mundur sedikit supaya seluruh benda masuk layar.")
     if iou < 0.88 and result["distance_cv"] > 0.35:

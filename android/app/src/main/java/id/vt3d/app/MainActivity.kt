@@ -55,6 +55,8 @@ import java.util.concurrent.Executors
 import javax.net.ssl.SSLHandshakeException
 
 @ExperimentalCamera2Interop
+internal class Quality(val id: Int, val preset: String, val label: String, val meaning: String)
+
 class MainActivity : Activity() {
     private lateinit var store: Store
     private lateinit var look: Look
@@ -116,7 +118,7 @@ class MainActivity : Activity() {
             openItem(target)
         } else if (draft != null) {
             showName(draft, "", savedInstanceState?.getString("name").orEmpty(),
-                savedInstanceState?.getBoolean("detail") ?: false)
+                qualityOf(savedInstanceState?.getString("quality")))
         } else if (savedInstanceState?.getString("page") == "settings") {
             showSettings()
         } else if (savedInstanceState?.getString("page") == "capture") {
@@ -137,7 +139,7 @@ class MainActivity : Activity() {
         outState.putString("selected", selected)
         outState.putString("cameraMode", cameraMode)
         outState.putString("name", nameInput?.text?.toString())
-        outState.putBoolean("detail", presetInput?.checkedRadioButtonId == DETAIL_PRESET)
+        outState.putString("quality", presetInput?.let { chosenQuality(it).preset })
         super.onSaveInstanceState(outState)
     }
 
@@ -761,7 +763,7 @@ class MainActivity : Activity() {
         return final.takeIf { partial.length() <= JOB_LIMIT && videoDuration(partial) > 0 && partial.renameTo(final) }
     }
 
-    private fun showName(draft: Draft, note: String, previous: String = "", detail: Boolean = false) {
+    private fun showName(draft: Draft, note: String, previous: String = "", quality: Quality = qualityOf(null)) {
         leave()
         val body = column().apply { addView(header("Simpan", theme.text)) }
         val content = scroll(body)
@@ -795,14 +797,10 @@ class MainActivity : Activity() {
         content.addView(missing)
         content.addView(look.text("Kualitas", 15, theme.muted, 600).apply { setPadding(0, dp(16), 0, dp(6)) })
         val meaning = look.text("", 15, theme.muted).apply { setPadding(0, dp(6), 0, dp(12)) }
-        fun explain(id: Int) {
-            meaning.text = if (id == DETAIL_PRESET) "Lebih halus, tapi lebih lama dibuat." else "Lebih cepat jadi, bentuknya lebih sederhana."
-        }
-        val start = if (detail) DETAIL_PRESET else PREVIEW_PRESET
-        val presets = segments(listOf("Cepat" to PREVIEW_PRESET, "Detail" to DETAIL_PRESET), start,
-            theme.surface, theme.text, theme.main, theme.onMain, ::explain)
+        val presets = segments(QUALITIES.map { it.label to it.id }, quality.id,
+            theme.surface, theme.text, theme.main, theme.onMain) { id -> meaning.text = QUALITIES.first { it.id == id }.meaning }
         presetInput = presets
-        explain(start)
+        meaning.text = quality.meaning
         content.addView(presets, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         content.addView(meaning)
         content.addView(look.button("Simpan dan kirim") {
@@ -813,8 +811,7 @@ class MainActivity : Activity() {
                 return@button
             }
             try {
-                val item = store.saveDraft(draft, title, if (presets.checkedRadioButtonId == DETAIL_PRESET)
-                    "detail" else "preview")
+                val item = store.saveDraft(draft, title, chosenQuality(presets).preset)
                 SyncWorker.schedule(this, item.id)
                 showHome()
                 askNotifications()
@@ -1159,7 +1156,7 @@ class MainActivity : Activity() {
         }
         if (!item.deleting) choices += Choice("Hapus benda ini") { askDelete(item) }
         choices += Choice("Tutup")
-        val kind = if (item.preset == "preview") "Kualitas cepat" else "Kualitas detail"
+        val kind = "Kualitas ${qualityOf(item.preset).label.lowercase()}"
         ask(item.name, "$kind · ${size(if (playable) item.modelBytes else item.total)}", *choices.toTypedArray())
     }
 
@@ -1326,8 +1323,13 @@ class MainActivity : Activity() {
     private companion object {
         const val CAMERA_PERMISSION = 10
         const val NOTIFICATION_PERMISSION = 11
-        const val PREVIEW_PRESET = 100
-        const val DETAIL_PRESET = 101
+        val QUALITIES = listOf(
+            Quality(104, "fast", "Kilat", "Paling cepat jadi. Bentuk dan gambarnya lebih sederhana."),
+            Quality(100, "preview", "Sedang", "Seimbang antara cepat dan rapi."),
+            Quality(101, "detail", "Bagus", "Paling halus, tapi paling lama dibuat."))
+
+        fun qualityOf(preset: String?) = QUALITIES.find { it.preset == preset } ?: QUALITIES[1]
+        fun chosenQuality(input: RadioGroup) = QUALITIES.first { it.id == input.checkedRadioButtonId }
         const val VIDEO_MODE = 102
         const val PHOTO_MODE = 103
         const val STEPS = 7

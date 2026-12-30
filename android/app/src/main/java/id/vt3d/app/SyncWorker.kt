@@ -168,7 +168,7 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
         val partial = File(model.parentFile, "${item.id}.part")
         var expected = 0L
         try {
-            server.model(item.remoteId, if (item.preset == "preview") 4L * 1024 * 1024 else MODEL_LIMIT) { length, input ->
+            server.model(item.remoteId, if (item.preset == "detail") MODEL_LIMIT else 4L * 1024 * 1024) { length, input ->
                 expected = length
                 if (applicationContext.filesDir.usableSpace < length + FREE_RESERVE) throw StorageFull()
                 FileOutputStream(partial).use { output ->

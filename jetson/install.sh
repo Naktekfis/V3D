@@ -19,7 +19,7 @@ create() {
 # The worker goes first, so it can hand an unfinished recording back to the old server.
 docker stop -t 30 v3d-worker >/dev/null 2>&1 || true
 create v3d-server --ip 172.31.87.2 --read-only --memory 192m --memory-swap 192m -p 8443:8443 \
-    --mount type=bind,src="$H/server/data",dst=/data v3d-server:1 --open-registration
+    --mount type=bind,src="$H/server/data",dst=/data v3d-server:1 --open-registration --share-port 8080
 create v3d-tailscale --ip 172.31.87.3 --memory 128m -e HOME=/tmp -v "$H/tailscale:/state" \
     --entrypoint tailscaled tailscale/tailscale:stable \
     --tun=userspace-networking --statedir=/state --socket=/tmp/ts.sock

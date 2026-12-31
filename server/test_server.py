@@ -20,13 +20,14 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from types import SimpleNamespace
 
 from server import CHUNK, DAY, GUEST_DAILY, INVITE_SECONDS, MIB, PUMP
 from server import REDEEM_BURST, REDEEM_INTERVAL, SPARE_CLIENTS, Handler, Server, Store
+from server import ROOM_SECONDS, SHARE_CLIENTS, SHARE_TIMEOUT, ShareHandler, SharePage
 from setup import provision
-from worker import Client, PinError, failure, open_output, pipeline
+from worker import Client, JobLease, LeaseLost, PinError, elapsed, failure, open_output, pipeline, run_job
 
 HERE = Path(__file__).resolve().parent
 PYTHON = sys.executable
@@ -121,10 +122,14 @@ def handler_request(server, method, path, token, body=None, headers=None):
     if token is not None:
         fields["Authorization"] = "Bearer " + token
     fields.update(headers or {})
-    head = f"{method} /v1{path} HTTP/1.1\r\n"
-    head += "".join(f"{key}: {value}\r\n" for key, value in fields.items())
+    return memory_request(Handler, server, method, "/v1" + path, body, fields)
+
+
+def memory_request(handler, server, method, path, body=b"", fields=None):
+    head = f"{method} {path} HTTP/1.1\r\n"
+    head += "".join(f"{key}: {value}\r\n" for key, value in (fields or {}).items())
     conn = MemoryConnection(head.encode() + b"\r\n" + body)
-    Handler(conn, ("proxy", 0), server)
+    handler(conn, ("proxy", 0), server)
     head, payload = conn.output.split(b"\r\n\r\n", 1)
     if b"application/json" in head:
         payload = json.loads(payload)
@@ -567,6 +572,95 @@ class TestServer(unittest.TestCase):
         self.assertEqual(self.call(lease, "POST", "finish")[0], 200)
         self.assertEqual(self.state(job)["state"], "ready")
 
+    def test_share_listener_routes_and_connection_limits(self):
+        self.start("--share-port", "0")
+        line = self.proc.stdout.readline()
+        self.assertTrue(line.startswith("Share HTTP listening on port "))
+        share_port = int(line.split()[-1])
+        main = http.client.HTTPSConnection("127.0.0.1", self.port, timeout=2, context=self.cert)
+        try:
+            main.request("GET", "/s/" + "a" * 43)
+            self.assertEqual(main.getresponse().status, 404)
+        finally:
+            main.close()
+
+        # Trickle incomplete requests to occupy the public slots until their deadline.
+        with socket.create_connection(("127.0.0.1", share_port), timeout=2) as first:
+            first.sendall(b"GET ")
+            idle = [socket.create_connection(("127.0.0.1", share_port), timeout=2)
+                    for _ in range(SHARE_CLIENTS - 1)]
+            try:
+                self.assertEqual(self.req("GET", "/health")[0], 200)
+                with socket.create_connection(("127.0.0.1", share_port), timeout=2) as extra:
+                    self.assertEqual(extra.recv(1), b"")
+            finally:
+                for sock in idle:
+                    sock.close()
+
+        def public_status():
+            conn = http.client.HTTPConnection("127.0.0.1", share_port, timeout=2)
+            try:
+                conn.request("GET", "/v1/health")
+                with conn.getresponse() as reply:
+                    reply.read()
+                    return reply.status
+            except (OSError, http.client.RemoteDisconnected):
+                return None
+            finally:
+                conn.close()
+
+        self.assertEqual(wait_for(public_status), 404)
+
+    def test_slow_phone_receives_a_whole_shared_model(self):
+        self.start("--share-port", "0")
+        share_port = int(self.proc.stdout.readline().split()[-1])
+        job = self.job("shared", b"x", preset="fast")
+        claim = self.claim("fast")[1]
+        for name, payload in (("model.glb", GLB), ("metrics.json", b"{}")):
+            self.assertEqual(self.call(claim, "PUT", "results/" + name, payload)[0], 200)
+        self.assertEqual(self.call(claim, "POST", "finish")[0], 200)
+        size = 10 * MIB
+        model = struct.pack("<4sII", b"glTF", 2, size) + bytes(size - 12)
+        status, reply, _ = self.req("PUT", f"/jobs/{job}/share", model,
+                                    headers={"X-Content-SHA256": sha(model)})
+        self.assertEqual(status, 200)
+        with socket.socket() as phone:
+            # A small window keeps the kernel from hiding a slow phone from the server.
+            phone.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+            phone.settimeout(3)
+            phone.connect(("127.0.0.1", share_port))
+            phone.sendall(f"GET {reply['path']}/model.glb HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            started, received = time.monotonic(), 0
+            while data := phone.recv(64 * 1024):
+                received += len(data)
+                # Stay slower than the whole transfer may take under one fixed deadline.
+                time.sleep(max(0, received / size * (SHARE_TIMEOUT + 2) - (time.monotonic() - started)))
+        self.assertGreater(received, size)
+
+    def test_worker_stops_and_yields_refinement(self):
+        self.start()
+        status, value, _ = self.req("POST", "/jobs", dict(
+            key="progressive", name="Object", type="video", preset="preview", sizes=[4], progressive=True))
+        self.assertEqual(status, 201)
+        job_id = value["id"]
+        self.assertEqual(self.chunk(job_id, 0, b"hold", 4)[0], 200)
+        first = self.claim("fast")[1]
+        for name, payload in (("model.glb", GLB), ("metrics.json", b"{}")):
+            self.assertEqual(self.call(first, "PUT", "results/" + name, payload)[0], 200)
+        self.assertEqual(self.call(first, "POST", "finish")[0], 200)
+
+        worker = self.launch_worker()
+        wait_for(self.marker.exists)
+        new_job = self.job("new", b"x")
+        self.assertEqual(worker.wait(timeout=8), 0)
+        self.assertEqual(self.state(job_id)["revision"], 1)
+        self.assertTrue(self.state(job_id)["refining"])
+        self.assertFalse(Path(f"/proc/{self.marker.read_text()}").exists())
+        new = self.claim("preview")[1]
+        self.assertEqual(new["id"], new_job)
+        second = self.claim("preview")[1]
+        self.assertEqual((second["id"], second["attempt"]), (job_id, 1))
+
     def test_eight_guest_uploads(self):
         self.start("--open-registration", "--lease-seconds", "30")
         clients = []
@@ -687,6 +781,284 @@ class TestAccess(unittest.TestCase):
         self.assertEqual(self.req("POST", job + "/finish", token=self.worker,
                                   headers={"X-Lease": lease})[0], 200)
 
+    def queued(self, key, *, progressive=True, preset="detail", token=None, name=None):
+        token = token or self.phone
+        body = dict(key=key, name=name or key, type="video", preset=preset, sizes=[1])
+        if progressive:
+            body["progressive"] = True
+        status, result, _ = self.req("POST", "/jobs", body, token=token)
+        self.assertEqual(status, 201)
+        self.assertEqual(self.req("POST", "/jobs", body, token=token)[:2], (200, result))
+        path = "/jobs/" + result["id"]
+        self.assertEqual(self.upload(path, token)[0], 200)
+        return path
+
+    def claim_pass(self, *presets):
+        status, result, _ = self.req("POST", "/claim", dict(presets=list(presets)), token=self.worker)
+        self.assertIn(status, (200, 204))
+        return result or None
+
+    def work(self, claim, method, action, body=None, headers=None):
+        fields = {"X-Lease": claim["lease"], **(headers or {})}
+        if isinstance(body, bytes):
+            fields.setdefault("X-Content-SHA256", sha(body))
+        return self.req(method, f'/jobs/{claim["id"]}/{action}', body, token=self.worker, headers=fields)
+
+    def outputs(self, claim, model=GLB, metrics=b"{}"):
+        self.assertEqual(self.work(claim, "PUT", "results/model.glb", model)[0], 200)
+        self.assertEqual(self.work(claim, "PUT", "results/metrics.json", metrics)[0], 200)
+
+    def check_revision(self, path, revision, refining, model=GLB, metrics=None):
+        status, job, _ = self.req("GET", path, token=self.phone)
+        self.assertEqual(status, 200)
+        self.assertEqual((job["state"], job["revision"], job["refining"], job["metrics"]),
+                         ("ready", revision, refining, {} if metrics is None else metrics))
+        code, payload, headers = self.req("GET", path + "/model.glb", token=self.phone)
+        self.assertEqual((code, payload), (200, model))
+        self.assertIn(f"X-Model-Revision: {revision}".encode(), headers)
+
+    def test_legacy_request_and_progressive_fast_each_publish_once(self):
+        self.start()
+        for progressive, preset in ((False, "detail"), (True, "fast")):
+            path = self.queued(preset, progressive=progressive, preset=preset)
+            self.assertEqual(self.req("GET", path, token=self.phone)[1]["revision"], 0)
+            first = self.claim_pass("fast", "detail")
+            self.assertEqual(first["preset"], preset)
+            self.outputs(first)
+            self.assertEqual(self.work(first, "POST", "finish")[0], 200)
+            self.check_revision(path, 1, False)
+            self.assertIsNone(self.claim_pass("fast", "detail"))
+
+    def test_progressive_revisions_switch_model_and_metrics_together(self):
+        self.start()
+        path = self.queued("progressive")
+        self.assertIsNone(self.claim_pass("detail"))
+        first = self.claim_pass("fast", "detail")
+        self.assertEqual((first["preset"], first["attempt"]), ("fast", 1))
+        oversized = {"Content-Length": str(4 * MIB + 1), "X-Content-SHA256": sha(b"")}
+        self.assertEqual(self.work(first, "PUT", "results/model.glb", headers=oversized)[0], 413)
+        self.outputs(first, GLB, b'{"pass":1}')
+        self.assertEqual(self.work(first, "POST", "finish")[0], 200)
+        self.check_revision(path, 1, True, metrics={"pass": 1})
+        second = self.claim_pass("fast", "detail")
+        self.assertEqual((second["id"], second["preset"], second["attempt"]), (first["id"], "detail", 1))
+        self.queued("waiting")
+        self.assertTrue(self.work(second, "POST", "heartbeat", {})[1]["yield"])
+        begin = struct.pack("<4sII", b"glTF", 2, 4 * MIB + 1)
+        model = begin + bytes(4 * MIB + 1 - len(begin))
+        self.assertEqual(self.work(second, "PUT", "results/model.glb", model)[0], 200)
+        self.assertEqual(self.work(second, "POST", "finish")[1]["error"], "missing_results")
+        self.check_revision(path, 1, True, metrics={"pass": 1})
+        with self.store.published(self.store.job(first["id"]), "model.glb").open("rb") as download:
+            self.assertEqual(self.work(second, "PUT", "results/metrics.json", b'{"pass":2}')[0], 200)
+            self.check_revision(path, 1, True, metrics={"pass": 1})
+            self.assertEqual(self.work(second, "POST", "finish")[0], 200)
+            self.assertEqual(self.work(second, "POST", "finish")[0], 200)
+            self.assertEqual(download.read(), GLB)
+        self.check_revision(path, 2, False, model=model, metrics={"pass": 2})
+        jobs = self.req("GET", "/jobs", token=self.phone)[1]
+        self.assertEqual(next(job["revision"] for job in jobs if job["id"] == first["id"]), 2)
+
+    def test_refinement_yields_without_attempt_and_first_passes_overtake(self):
+        self.start()
+        path = self.queued("progressive")
+        first = self.claim_pass("fast", "detail")
+        self.outputs(first)
+        self.assertEqual(self.work(first, "POST", "finish")[0], 200)
+        older = self.queued("older", progressive=False, preset="preview")
+        self.assertIsNone(self.claim_pass("detail"))
+        ordinary = self.claim_pass("preview", "detail")
+        self.assertEqual("/jobs/" + ordinary["id"], older)
+        second = self.claim_pass("fast", "detail")
+        self.assertEqual(second["id"], first["id"])
+        self.outputs(second, metrics=b'{"discarded":true}')
+        later = self.queued("later", progressive=False)
+        self.assertEqual(self.req("GET", later, token=self.phone)[1]["ahead"], 1)
+        self.assertTrue(self.work(second, "POST", "heartbeat", {"stage": "mesh"})[1]["yield"])
+        self.check_revision(path, 1, True)
+        self.assertEqual(self.work(second, "POST", "yield")[0], 200)
+        self.assertEqual(self.work(second, "POST", "yield")[0], 200)
+        self.assertEqual(self.work(second, "POST", "finish")[1]["error"], "stale_lease")
+        self.assertEqual("/jobs/" + self.claim_pass("fast", "detail")["id"], later)
+        retry = self.claim_pass("fast", "detail")
+        self.assertEqual((retry["id"], retry["attempt"]), (second["id"], 1))
+        self.assertEqual(self.work(retry, "POST", "finish")[1]["error"], "missing_results")
+        self.check_revision(path, 1, True)
+
+    def test_refinement_failure_restart_lease_expiry_and_source_retention(self):
+        self.args.retention_seconds = 5
+        with patch("server.now", return_value=100) as clock:
+            self.start()
+            path = self.queued("progressive")
+            first = self.claim_pass("fast")
+            self.outputs(first)
+            self.assertEqual(self.work(first, "POST", "finish")[0], 200)
+            clock.return_value = 110
+            second = self.claim_pass("detail")
+            self.outputs(second, metrics=b'{"discarded":true}')
+            self.store.db.close()
+            self.store.instance.close()
+            self.start()
+            self.check_revision(path, 1, True)
+            self.assertEqual(self.work(second, "GET", "source")[:2], (200, b"x"))
+            failure = dict(permanent=False, code="worker_restarted", message="Terputus.")
+            self.assertEqual(self.work(second, "POST", "fail", failure)[0], 200)
+            self.check_revision(path, 1, True)
+            second = self.claim_pass("detail")
+            self.assertEqual(second["attempt"], 2)
+            clock.return_value += self.args.lease_seconds + 1
+            self.store.maintain()
+            self.assertEqual(self.work(second, "POST", "fail", failure)[1]["error"], "stale_lease")
+            self.check_revision(path, 1, True)
+            second = self.claim_pass("detail")
+            self.assertEqual(second["attempt"], 3)
+            self.assertEqual(self.work(second, "POST", "fail", failure)[0], 200)
+            self.check_revision(path, 1, False)
+            self.assertIsNone(self.claim_pass("detail"))
+            source = self.store.source(self.store.job(first["id"]))
+            self.assertTrue(source.exists())
+            clock.return_value += 6
+            self.store.maintain()
+            self.assertFalse(source.exists())
+            self.check_revision(path, 1, False)
+
+    def test_job_deletion_revokes_refinement_lease_and_both_links(self):
+        self.start()
+        path = self.queued("progressive")
+        first = self.claim_pass("fast")
+        self.outputs(first)
+        self.assertEqual(self.work(first, "POST", "finish")[0], 200)
+        links = [self.req("PUT", path + "/" + kind, GLB, token=self.phone,
+                          headers={"X-Content-SHA256": sha(GLB)})[1]["path"]
+                 for kind in ("share", "room")]
+        second = self.claim_pass("detail")
+        self.outputs(second, metrics=b'{"discarded":true}')
+        with self.store.published(self.store.job(first["id"]), "model.glb").open("rb") as download:
+            self.assertEqual(self.req("DELETE", path, token=self.phone)[0], 204)
+            self.assertEqual(download.read(), GLB)
+        self.assertEqual(self.req("GET", path, token=self.phone)[0], 404)
+        self.assertEqual(self.work(second, "POST", "heartbeat", {})[0], 404)
+        self.assertEqual(self.work(second, "GET", "source")[0], 404)
+        self.assertEqual(self.work(second, "POST", "finish")[0], 404)
+        share = SimpleNamespace(store=self.store, page=SharePage(), extend=lambda _: None)
+        for link in links:
+            self.assertEqual(memory_request(ShareHandler, share, "GET", link)[0], 404)
+
+    def test_links_replace_end_expire_escape_and_count_for_quota(self):
+        with patch("server.now", return_value=100) as clock:
+            self.start()
+            guest = self.guest("Owner of object")
+            foreign = self.guest("Different phone")
+            name = '<img src=x onerror="alert(1)"> & kopi'
+            path = self.queued("object", progressive=False, token=guest, name=name)
+
+            def put(kind, data=GLB, token=guest, **headers):
+                fields = {"X-Content-SHA256": sha(data), **headers}
+                return self.req("PUT", f"{path}/{kind}", data, token=token, headers=fields)
+
+            self.assertEqual(put("share")[0], 404)
+            lease = self.claim_pass("detail")
+            self.outputs(lease)
+            self.assertEqual(self.work(lease, "POST", "finish")[0], 200)
+            self.assertEqual(put("share", token=foreign)[0], 404)
+            self.assertEqual(self.req("DELETE", path + "/share", token=foreign)[0], 404)
+            self.assertEqual(put("room", token=self.phone)[0], 404)
+            self.assertEqual(self.req("DELETE", path + "/share", token=self.phone)[0], 404)
+            self.assertEqual(put("share", b"not a GLB")[0], 400)
+            self.assertEqual(put("share", **{"X-Content-SHA256": sha(b"wrong")})[1]["error"], "bad_hash")
+            self.assertEqual(put("share", **{"Content-Length": str(10 * MIB + 1)})[0], 413)
+
+            share_server = SimpleNamespace(store=self.store, page=SharePage(), extend=lambda _: None)
+
+            def view(url):
+                return memory_request(ShareHandler, share_server, "GET", url)
+
+            status, value, _ = put("share")
+            self.assertEqual(status, 200)
+            share = value["path"]
+            self.assertRegex(share, r"^/s/[a-zA-Z0-9_-]{43}$")
+            status, page, headers = view(share)
+            self.assertEqual(status, 200)
+            self.assertIn(b'<title>&lt;img src=x onerror=&quot;alert(1)&quot;&gt; &amp; kopi</title>', page)
+            self.assertIn(b"<bdi>&lt;img", page)
+            self.assertNotIn(name.encode(), page)
+            self.assertIn(b"frame-ancestors 'none'", headers)
+            self.assertIn(b"script-src 'sha256-", headers)
+            model_url = share + "/model.glb"
+            for response in (view(share), view(model_url), view("/v1/jobs")):
+                for field in (b"Cache-Control: no-store", b"X-Content-Type-Options: nosniff",
+                              b"Referrer-Policy: no-referrer", b"X-Robots-Tag: noindex"):
+                    self.assertIn(field, response[2])
+            self.assertEqual(view(model_url)[:2], (200, GLB))
+            self.assertEqual(view("/" + share)[0], 404)
+            self.assertEqual(view(share + "?name=object")[0], 404)
+            updated = GLB[:-1] + b"b"
+            with self.store.public_link(share.split("/")[-1], True) as opened:
+                self.assertEqual(put("share", updated)[:2], (200, {"path": share}))
+                self.assertEqual(view(model_url)[:2], (200, updated))
+                self.assertEqual(opened.read(), GLB)
+            self.assertEqual(self.req("GET", path + "/model.glb", token=guest)[1], GLB)
+
+            # One source byte, two job results, and one shared GLB already occupy the budget.
+            self.args.store_bytes = 1 + len(GLB) + len(b"{}") + len(updated) + len(GLB) - 1
+            self.assertEqual(put("room")[0], 507)
+            self.args.store_bytes = 1 << 30
+            room = put("room")[1]["path"]
+            self.assertNotEqual(room, share)
+            clock.return_value += ROOM_SECONDS - 1
+            self.assertEqual(put("room", updated)[1]["path"], room)
+            clock.return_value += ROOM_SECONDS - 1
+            self.assertEqual(view(room + "/model.glb")[:2], (200, updated))
+            clock.return_value += 1
+            unknown = view("/s/" + "z" * 43)[:2]
+            self.assertEqual(view(room)[:2], unknown)
+            self.assertEqual(view(room + "/model.glb")[:2], unknown)
+            self.store.maintain()
+            self.assertNotEqual(put("room")[1]["path"], room)
+            self.assertEqual(view(share)[0], 200)
+            for _ in range(2):
+                self.assertEqual(self.req("DELETE", path + "/share", token=guest)[0], 204)
+            self.assertEqual(view(share)[:2], unknown)
+            self.assertEqual(view(model_url)[:2], unknown)
+            self.assertEqual(view("/v1/jobs")[:2], unknown)
+            self.assertEqual(memory_request(Handler, self.server, "GET", share)[0], 404)
+
+    def test_worker_stops_pipeline_without_failing_a_yielded_lease(self):
+        marker = self.data / "pipeline-pid"
+        program = self.data / "fake"
+        program.write_text(FAKE_PIPELINE)
+        program.chmod(0o700)
+        source = self.data / "video.mp4"
+        source.write_bytes(b"hold")
+        terminal = []
+
+        def call(method, path, body, token):
+            if path.endswith("/heartbeat"):
+                return {"yield": marker.exists()}
+            terminal.append((method, path, body, token))
+            return {"ok": True}
+
+        args = SimpleNamespace(pipeline=program, lease_seconds=3, heartbeat_seconds=.05,
+                               timeout=.5, pipeline_seconds=6)
+        job = dict(id="job", lease="lease", type="video", preset="detail")
+        lease = JobLease(SimpleNamespace(call=call), job, args, threading.Event(), elapsed())
+        with patch("worker.download", return_value=source), patch.dict(os.environ, TEST_MARKER=str(marker)):
+            run_job(lease, self.data)
+        self.assertEqual(terminal, [("POST", "/jobs/job/yield", None, "lease")])
+        self.assertFalse(Path(f"/proc/{marker.read_text()}").exists())
+
+    def test_worker_treats_deleted_job_as_lost_lease(self):
+        cert = b"fake certificate"
+        client = Client("https://localhost", "worker", sha(cert), 1)
+        with patch("worker.http.client.HTTPSConnection") as factory:
+            connection = factory.return_value
+            connection.sock.getpeercert.return_value = cert
+            response = MagicMock(status=404)
+            response.read.return_value = b'{"error":"not_found"}'
+            connection.getresponse.return_value.__enter__.return_value = response
+            with self.assertRaises(LeaseLost):
+                client.call("POST", "/jobs/deleted/heartbeat", {}, "lease")
+
     def test_slow_guest_uploads_do_not_hold_up_the_owner(self):
         self.start()
         self.store.chunk_slots = None  # Using it would fail.
@@ -770,7 +1142,9 @@ class TestAccess(unittest.TestCase):
             self.start()
             db = self.store.db
             rows = db.execute("SELECT * FROM jobs ORDER BY created").fetchall()
-            self.assertEqual([tuple(row)[:-1] for row in rows], old)
+            self.assertEqual([tuple(row)[:len(old[0])] for row in rows], old)
+            self.assertTrue(all(row["refine_state"] is None and row["refine_attempts"] == 0
+                                for row in rows))
             self.assertEqual([row["arrived"] for row in rows], [None, 2, 3, 4])
             for row in rows:
                 self.assertEqual(self.store.source(row).read_bytes(), b"x")

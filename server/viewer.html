@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{NAME}}</title>
+<style>
+:root { color-scheme: light dark; font: 16px system-ui, sans-serif; background: #f5f4ef; color: #242520; }
+body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+h1, footer { text-align: center; padding-inline: 1rem; }
+h1 { margin: 0; padding-top: 1rem; font-size: clamp(1rem, 4vw, 1.5rem); overflow-wrap: anywhere; }
+main { position: relative; display: grid; place-items: center; min-height: 55vh; }
+canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+canvas:active { cursor: grabbing; }
+p { z-index: 1; margin: 1rem; text-align: center; pointer-events: none; }
+footer { padding-bottom: max(.75rem, env(safe-area-inset-bottom)); font-size: .75rem; opacity: .72; }
+@media (prefers-color-scheme: dark) {
+  :root { background: #191b19; color: #efefe7; }
+}
+</style>
+</head>
+<body>
+<h1><bdi>{{NAME}}</bdi></h1>
+<main>
+  <canvas aria-label="Model 3D" tabindex="0"></canvas>
+  <p role="status">Memuat model…</p>
+</main>
+<footer>Dibuat dengan V3D</footer>
+<script>
+"use strict";
+
+const canvas = document.querySelector("canvas");
+const status = document.querySelector("p");
+const motion = matchMedia("(prefers-reduced-motion: reduce)");
+const limit = 10 * 1024 * 1024;
+
+function requireGLB(valid) {
+  if (!valid) throw new Error("Invalid model");
+}
+
+function one(values) {
+  requireGLB(Array.isArray(values) && values.length === 1);
+  return values[0];
+}
+
+function at(values, index) {
+  requireGLB(Number.isInteger(index) && index >= 0 && index < values.length);
+  return values[index];
+}
+
+function jpegSize(bytes) {
+  requireGLB(bytes.length >= 4 && bytes[0] === 255 && bytes[1] === 216 &&
+    bytes[bytes.length - 2] === 255 && bytes[bytes.length - 1] === 217);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  let size;
+  for (let offset = 2; offset < bytes.length;) {
+    requireGLB(bytes[offset++] === 255);
+    while (bytes[offset] === 255) offset++;
+    const marker = bytes[offset++];
+    requireGLB(offset + 2 <= bytes.length);
+    const length = view.getUint16(offset);
+    requireGLB(length >= 2 && length <= bytes.length - offset);
+    if (marker === 192 || marker === 194) {
+      requireGLB(!size && length >= 8);
+      const height = view.getUint16(offset + 3);
+      const width = view.getUint16(offset + 5);
+      requireGLB(width > 0 && height > 0 && Math.max(width, height) <= 4096);
+      size = [width, height];
+    }
+    if (marker === 218) {
+      requireGLB(size);
+      return size;
+    }
+    offset += length;
+  }
+  throw new Error("Missing JPEG scan");
+}
+
+function parseGLB(raw) {
+  requireGLB(raw.byteLength > 28 && raw.byteLength <= limit);
+  const header = new DataView(raw);
+  const word = offset => header.getUint32(offset, true);
+  const jsonSize = word(12);
+  const binStart = 28 + jsonSize;
+  requireGLB(word(0) === 0x46546c67 && word(4) === 2 && word(8) === raw.byteLength &&
+    word(16) === 0x4e4f534a && jsonSize > 0 && jsonSize <= 65536 && jsonSize % 4 === 0 &&
+    binStart < raw.byteLength);
+  const binSize = word(binStart - 8);
+  requireGLB(word(binStart - 4) === 0x004e4942 && binSize % 4 === 0 &&
+    binSize === raw.byteLength - binStart);
+  const doc = JSON.parse(new TextDecoder("utf-8", {fatal: true})
+    .decode(new Uint8Array(raw, 20, jsonSize)));
+  const buffer = one(doc.buffers);
+  const node = one(doc.nodes);
+  const primitive = one(one(doc.meshes).primitives);
+  const material = one(doc.materials);
+  const image = one(doc.images);
+  requireGLB(doc.asset.version === "2.0" && doc.scene === 0 && one(one(doc.scenes).nodes) === 0 &&
+    node.mesh === 0 && Object.keys(node).length === 1 && primitive.mode === 4 &&
+    primitive.material === 0 && material.pbrMetallicRoughness.baseColorTexture.index === 0 &&
+    one(doc.textures).source === 0 && image.mimeType === "image/jpeg" && !("uri" in image) &&
+    !("uri" in buffer) && Number.isInteger(buffer.byteLength) &&
+    buffer.byteLength >= binSize - 3 && buffer.byteLength <= binSize &&
+    Array.isArray(doc.bufferViews) && doc.bufferViews.length === 5 &&
+    Array.isArray(doc.accessors) && doc.accessors.length === 4);
+
+  const ranges = doc.bufferViews.map(view => {
+    const start = view.byteOffset ?? 0;
+    const size = view.byteLength;
+    requireGLB(view.buffer === 0 && !("byteStride" in view) && Number.isInteger(start) &&
+      start >= 0 && start % 4 === 0 && Number.isInteger(size) && size > 0 &&
+      size <= buffer.byteLength - start);
+    return {start, size};
+  });
+  const sorted = ranges.slice().sort((a, b) => a.start - b.start);
+  for (let i = 1; i < sorted.length; i++) {
+    requireGLB(sorted[i - 1].start + sorted[i - 1].size <= sorted[i].start);
+  }
+  const used = new Set();
+  function data(index, type, width) {
+    const spec = at(doc.accessors, index);
+    const range = at(ranges, spec.bufferView);
+    const components = type === "SCALAR"
+      ? {5123: Uint16Array, 5125: Uint32Array}
+      : {5126: Float32Array};
+    const ArrayType = components[spec.componentType];
+    requireGLB(ArrayType && Number.isInteger(spec.componentType) && spec.type === type &&
+      !("byteOffset" in spec) && !("sparse" in spec) && !spec.normalized &&
+      Number.isInteger(spec.count) && spec.count > 0 &&
+      spec.count === range.size / (width * ArrayType.BYTES_PER_ELEMENT) && !used.has(range));
+    used.add(range);
+    return new ArrayType(raw, binStart + range.start, spec.count * width);
+  }
+  const attributes = primitive.attributes;
+  const xyz = data(attributes.POSITION, "VEC3", 3);
+  const normals = data(attributes.NORMAL, "VEC3", 3);
+  const uv = data(attributes.TEXCOORD_0, "VEC2", 2);
+  const indices = data(primitive.indices, "SCALAR", 1);
+  const count = xyz.length / 3;
+  requireGLB(normals.length === xyz.length && uv.length === count * 2 &&
+    indices.length % 3 === 0 && indices.length <= 300000);
+  for (const i of indices) requireGLB(i < count);
+  for (const n of normals) requireGLB(Number.isFinite(n) && Math.abs(n) <= 1.01);
+  for (const v of uv) requireGLB(v >= 0 && v <= 1);
+
+  const low = [Infinity, Infinity, Infinity];
+  const high = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < xyz.length; i++) {
+    const v = xyz[i];
+    requireGLB(Number.isFinite(v));
+    const axis = i % 3;
+    low[axis] = Math.min(low[axis], v);
+    high[axis] = Math.max(high[axis], v);
+  }
+  const center = low.map((v, i) => (high[i] + v) / 2);
+  const radius = Math.hypot(...high.map((v, i) => v - center[i]));
+  requireGLB(radius > 0);
+  for (let i = 0; i < xyz.length; i++) xyz[i] = (xyz[i] - center[i % 3]) / radius;
+
+  const imageRange = at(ranges, image.bufferView);
+  requireGLB(!used.has(imageRange));
+  const jpeg = new Uint8Array(raw, binStart + imageRange.start, imageRange.size);
+  return {xyz, normals, uv, indices, jpeg, size: jpegSize(jpeg)};
+}
+
+function renderer(gl, mesh, bitmap) {
+  const program = gl.createProgram();
+  function shader(kind, source) {
+    const part = gl.createShader(kind);
+    gl.shaderSource(part, source);
+    gl.compileShader(part);
+    if (!gl.getShaderParameter(part, gl.COMPILE_STATUS)) throw new Error("Shader compilation failed");
+    gl.attachShader(program, part);
+    gl.deleteShader(part);
+  }
+  shader(gl.VERTEX_SHADER, `#version 300 es
+    layout(location=0) in vec3 position;
+    layout(location=1) in vec3 normal;
+    layout(location=2) in vec2 uv;
+    uniform vec2 angles;
+    uniform vec2 projection;
+    uniform float cameraDistance;
+    out vec2 texCoord;
+    out vec3 surfaceNormal;
+    vec3 turn(vec3 p) {
+      float c = cos(angles.x), s = sin(angles.x);
+      p = vec3(c*p.x + s*p.z, p.y, -s*p.x + c*p.z);
+      c = cos(angles.y); s = sin(angles.y);
+      return vec3(p.x, c*p.y - s*p.z, s*p.y + c*p.z);
+    }
+    void main() {
+      vec3 p = turn(position);
+      p.z -= cameraDistance;
+      gl_Position = vec4(p.xy * projection, -1.00669*p.z - 0.20067, -p.z);
+      texCoord = uv;
+      surfaceNormal = turn(normal);
+    }`);
+  shader(gl.FRAGMENT_SHADER, `#version 300 es
+    precision mediump float;
+    uniform sampler2D atlas;
+    in vec2 texCoord;
+    in vec3 surfaceNormal;
+    out vec4 color;
+    void main() {
+      vec3 n = surfaceNormal / max(length(surfaceNormal), 0.001);
+      if (!gl_FrontFacing) n = -n;
+      float light = 0.79 + 0.21 * max(dot(n, vec3(-0.35, 0.43, 0.83)), 0.0);
+      color = vec4(texture(atlas, texCoord).rgb * light, 1.0);
+    }`);
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error("Shader link failed");
+  gl.useProgram(program);
+  const angles = gl.getUniformLocation(program, "angles");
+  const projection = gl.getUniformLocation(program, "projection");
+  const distance = gl.getUniformLocation(program, "cameraDistance");
+  gl.uniform1i(gl.getUniformLocation(program, "atlas"), 0);
+
+  function bind(target, data) {
+    gl.bindBuffer(target, gl.createBuffer());
+    gl.bufferData(target, data, gl.STATIC_DRAW);
+  }
+  [mesh.xyz, mesh.normals, mesh.uv].forEach((data, index) => {
+    bind(gl.ARRAY_BUFFER, data);
+    gl.enableVertexAttribArray(index);
+    gl.vertexAttribPointer(index, index === 2 ? 2 : 3, gl.FLOAT, false, 0, 0);
+  });
+  bind(gl.ELEMENT_ARRAY_BUFFER, mesh.indices);
+  const indexType = mesh.indices instanceof Uint16Array ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT;
+  gl.enable(gl.DEPTH_TEST);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, bitmap);
+  if (gl.getError() !== gl.NO_ERROR) throw new Error("Model upload failed");
+
+  return (yaw, pitch, zoom) => {
+    const density = Math.min(devicePixelRatio || 1, 2, 2048 / Math.max(canvas.clientWidth, canvas.clientHeight));
+    const width = Math.max(1, Math.round(canvas.clientWidth * density));
+    const height = Math.max(1, Math.round(canvas.clientHeight * density));
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.uniform2f(angles, yaw, pitch);
+    const focal = 2.414 * Math.min(width, height);
+    gl.uniform2f(projection, focal / width, focal / height);
+    gl.uniform1f(distance, zoom);
+    gl.drawElements(gl.TRIANGLES, mesh.indices.length, indexType, 0);
+  };
+}
+
+function interact(draw) {
+  let yaw = 0.35, pitch = 0.15, zoom = 3.2, touched = false, last = 0, frame = 0;
+  const pointers = new Map();
+  const spin = () => !touched && !motion.matches;
+  function render(time) {
+    frame = 0;
+    if (spin() && last) yaw = (yaw + Math.min(time - last, 50) * 0.00035) % (2 * Math.PI);
+    last = time;
+    draw(yaw, pitch, zoom);
+    if (spin()) schedule();
+  }
+  function schedule() {
+    if (!frame) frame = requestAnimationFrame(render);
+  }
+  function turn(dx, dy) {
+    yaw = (yaw + dx * 0.009) % (2 * Math.PI);
+    pitch = Math.max(-1.55, Math.min(1.55, pitch + dy * 0.009));
+  }
+  function magnify(factor) {
+    zoom = Math.max(1.8, Math.min(9, zoom * factor));
+  }
+  function spacing() {
+    const [a, b] = pointers.values();
+    return Math.hypot(a.x - b.x, a.y - b.y);
+  }
+  canvas.addEventListener("pointerdown", event => {
+    touched = true;
+    if (pointers.size >= 2) return;
+    canvas.setPointerCapture(event.pointerId);
+    pointers.set(event.pointerId, {x: event.clientX, y: event.clientY});
+  });
+  canvas.addEventListener("pointermove", event => {
+    const prior = pointers.get(event.pointerId);
+    if (!prior) return;
+    const oldSpacing = pointers.size === 2 ? spacing() : 0;
+    pointers.set(event.pointerId, {x: event.clientX, y: event.clientY});
+    if (pointers.size === 2) {
+      const newSpacing = spacing();
+      if (oldSpacing > 0 && newSpacing > 0) magnify(oldSpacing / newSpacing);
+    } else {
+      turn(event.clientX - prior.x, event.clientY - prior.y);
+    }
+    schedule();
+  });
+  for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    canvas.addEventListener(name, event => pointers.delete(event.pointerId));
+  }
+  canvas.addEventListener("wheel", event => {
+    event.preventDefault();
+    touched = true;
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
+    magnify(Math.exp(Math.max(-400, Math.min(400, event.deltaY * unit)) * 0.002));
+    schedule();
+  }, {passive: false});
+  const keys = {
+    ArrowLeft: () => turn(-16, 0), ArrowRight: () => turn(16, 0),
+    ArrowUp: () => turn(0, -16), ArrowDown: () => turn(0, 16),
+    "+": () => magnify(0.87), "-": () => magnify(1.15)
+  };
+  canvas.addEventListener("keydown", event => {
+    if (!Object.hasOwn(keys, event.key)) return;
+    event.preventDefault();
+    touched = true;
+    keys[event.key]();
+    schedule();
+  });
+  if (typeof ResizeObserver !== "undefined") new ResizeObserver(schedule).observe(canvas);
+  else addEventListener("resize", schedule);
+  if (motion.addEventListener) motion.addEventListener("change", schedule);
+  else motion.addListener(schedule);
+  schedule();
+}
+
+function unavailable() {
+  status.textContent = "Model tidak dapat ditampilkan.";
+  status.hidden = false;
+}
+
+async function load() {
+  const gl = canvas.getContext("webgl2", {alpha: true, antialias: true});
+  if (!gl) throw new Error("WebGL2 unavailable");
+  canvas.addEventListener("webglcontextlost", unavailable);
+  const response = await fetch(location.pathname + "/model.glb", {
+    cache: "no-store", credentials: "omit", redirect: "error"
+  });
+  const length = Number(response.headers.get("Content-Length"));
+  requireGLB(response.ok && Number.isInteger(length) && length > 0 && length <= limit);
+  const raw = await response.arrayBuffer();
+  requireGLB(raw.byteLength === length);
+  const mesh = parseGLB(raw);
+  const maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+  requireGLB(Math.max(...mesh.size) <= maxSize);
+  const bitmap = await createImageBitmap(new Blob([mesh.jpeg], {type: "image/jpeg"}));
+  try {
+    requireGLB(bitmap.width === mesh.size[0] && bitmap.height === mesh.size[1]);
+    interact(renderer(gl, mesh, bitmap));
+    status.hidden = true;
+  } finally {
+    bitmap.close();
+  }
+}
+
+load().catch(unavailable);
+</script>
+</body>
+</html>

@@ -1,9 +1,11 @@
 """HTTPS job queue with SQLite metadata and a disk-backed file store."""
 
 import argparse
+import base64
 import fcntl
 import hashlib
 import hmac
+from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -25,6 +27,10 @@ STAGES = {"frames", "poses", "masks", "mesh", "texture", "export"}
 PERMANENT = {"bad_input", "too_blurry", "too_few_views", "no_poses", "no_object"}
 RESULTS = {"model.glb", "metrics.json"}
 MODEL_LIMIT = {"fast": 4 * MIB, "preview": 4 * MIB, "detail": 10 * MIB}
+SHARE_LIMIT = 10 * MIB
+ROOM_SECONDS = 3600
+SHARE_CLIENTS = 12
+SHARE_TIMEOUT = 5  # Seconds for a request, then for every part of the model the phone accepts.
 PUMP = 64 * 1024
 CHUNK_WAIT = 15  # Seconds for a free chunk slot; the phone gives up on a reply after 30.
 DRAIN = 16 * MIB
@@ -58,6 +64,10 @@ def sync_dir(path):
 
 def now():
     return time.time()
+
+
+def revision(job):
+    return 2 if job["refine_state"] == "finished" else int(job["state"] == "ready")
 
 
 class Error(Exception):
@@ -141,6 +151,17 @@ class Store:
                 WHERE arrived IS NULL AND state!='uploading'
             """)
             self.db.execute("CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(state, arrived, id)")
+            if "refine_state" not in columns:
+                self.db.execute("ALTER TABLE jobs ADD COLUMN refine_state TEXT")
+            if "refine_attempts" not in columns:
+                self.db.execute("ALTER TABLE jobs ADD COLUMN refine_attempts INTEGER NOT NULL DEFAULT 0")
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS links (
+                    job_id TEXT NOT NULL, kind TEXT NOT NULL, token TEXT NOT NULL,
+                    token_hash TEXT NOT NULL UNIQUE, filename TEXT NOT NULL, expires REAL,
+                    PRIMARY KEY(job_id, kind)
+                )
+            """)
         sync_dir(args.data)
         self.recover()
 
@@ -203,19 +224,38 @@ class Store:
     def source(self, job):
         return self.folder(job) / "source"
 
-    def result(self, job, name):
+    def result(self, job, name, refine=False):
+        if refine:
+            return self.folder(job) / f'refine-{job["lease"]}-{name}'
         return self.folder(job) / f'{job["attempts"]}-{name}'
+
+    def published(self, job, name):
+        return self.result(job, name, job["refine_state"] == "finished")
+
+    def pass_preset(self, job):
+        request = json.loads(job["request"])
+        if job["state"] != "ready" and request.get("progressive"):
+            return "fast"
+        return request["preset"]
 
     def recover(self):
         jobs = {job["id"]: job for job in self.db.execute("SELECT * FROM jobs")}
+        links = {}
+        for link in self.db.execute("SELECT job_id, filename FROM links"):
+            links.setdefault(link["job_id"], set()).add(link["filename"])
         for folder in self.root.iterdir():
             job = jobs.get(folder.name)
             if not job:
                 shutil.rmtree(folder)
                 continue
             keep = {"source"}
-            if job["state"] in {"running", "ready"}:
+            if job["state"] == "ready":
+                keep.update(self.published(job, name).name for name in RESULTS)
+            if job["state"] == "running":
                 keep.update(self.result(job, name).name for name in RESULTS)
+            if job["refine_state"] == "running":
+                keep.update(self.result(job, name, refine=True).name for name in RESULTS)
+            keep.update(links.get(job["id"], ()))
             for path in folder.iterdir():
                 if path.name not in keep:
                     path.unlink()
@@ -238,6 +278,17 @@ class Store:
             raise RuntimeError("Committed job directory is missing")
 
     def requeue(self, job, timestamp, code, message, outcome=None, permanent=False):
+        if job["refine_state"] == "running":
+            yielded = outcome == "yield"
+            pending = yielded or (not permanent and job["refine_attempts"] < 3)
+            with self.db:
+                self.db.execute("""
+                    UPDATE jobs SET refine_state=?, refine_attempts=refine_attempts-?,
+                        expires=NULL, stage=NULL, outcome=?, updated=? WHERE id=?
+                """, ("queued" if pending else None, int(yielded), outcome, timestamp, job["id"]))
+            for name in RESULTS:
+                self.result(job, name, refine=True).unlink(missing_ok=True)
+            return
         state = "failed" if permanent or job["attempts"] >= 3 else "queued"
         with self.db:
             self.db.execute("""
@@ -251,13 +302,15 @@ class Store:
         with self.lock:
             timestamp = now()
             expired = self.db.execute(
-                "SELECT * FROM jobs WHERE state='running' AND expires<=?", (timestamp,)
+                """SELECT * FROM jobs
+                   WHERE (state='running' OR refine_state='running') AND expires<=?""", (timestamp,)
             ).fetchall()
             for job in expired:
                 self.requeue(job, timestamp, "lease_expired",
                              "Pekerja terputus saat membuat model.")
             terminal = self.db.execute("""
                 SELECT * FROM jobs WHERE state IN ('ready','failed') AND updated<=?
+                    AND (refine_state IS NULL OR refine_state='finished')
             """, (timestamp - self.args.retention_seconds,)).fetchall()
             for job in terminal:
                 self.source(job).unlink(missing_ok=True)
@@ -267,16 +320,64 @@ class Store:
                 (timestamp - self.args.upload_seconds,)).fetchall()
             for job in abandoned:
                 self.remove(job)
+            expired_links = self.db.execute("SELECT * FROM links WHERE expires<=?",
+                                            (timestamp,)).fetchall()
+            for link in expired_links:
+                self.end_link(link["job_id"], link["kind"])
 
     def remove(self, job):
         with self.db:
+            self.db.execute("DELETE FROM links WHERE job_id=?", (job["id"],))
             self.db.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
         self.source_hashes.pop(job["id"], None)
         shutil.rmtree(self.folder(job))
 
-    def job(self, job_id, phone=OWNER):
+    def link(self, job_id, kind):
+        return self.db.execute("SELECT * FROM links WHERE job_id=? AND kind=?",
+                               (job_id, kind)).fetchone()
+
+    def end_link(self, job_id, kind):
+        link = self.link(job_id, kind)
+        if link is not None:
+            with self.db:
+                self.db.execute("DELETE FROM links WHERE job_id=? AND kind=?", (job_id, kind))
+            (self.root / job_id / link["filename"]).unlink(missing_ok=True)
+
+    def publish_link(self, job, kind, temp):
+        timestamp = now()
+        prior = self.link(job["id"], kind)
+        token = (prior["token"] if prior and (prior["expires"] is None or prior["expires"] > timestamp)
+                 else secrets.token_urlsafe(32))
+        expires = timestamp + ROOM_SECONDS if kind == "room" else None
+        target = self.folder(job) / ("link-" + secrets.token_hex(16) + ".glb")
+        temp.replace(target)
+        sync_dir(target.parent)
+        with self.db:
+            self.db.execute("""
+                INSERT INTO links(job_id, kind, token, token_hash, filename, expires)
+                VALUES(?,?,?,?,?,?)
+                ON CONFLICT(job_id,kind) DO UPDATE SET token=excluded.token, token_hash=excluded.token_hash,
+                    filename=excluded.filename, expires=excluded.expires
+            """, (job["id"], kind, token, digest(token.encode()), target.name, expires))
+        if prior:
+            (target.parent / prior["filename"]).unlink(missing_ok=True)
+        return "/s/" + token
+
+    def public_link(self, token, model):
+        with self.lock:
+            link = self.db.execute("""
+                SELECT links.*, jobs.request FROM links JOIN jobs ON jobs.id=links.job_id
+                WHERE links.token_hash=? AND (links.expires IS NULL OR links.expires>?)
+            """, (digest(token.encode()), now())).fetchone()
+            if link is None or not hmac.compare_digest(link["token"], token):
+                return None
+            if model:
+                return (self.root / link["job_id"] / link["filename"]).open("rb")
+            return json.loads(link["request"])["name"]
+
+    def job(self, job_id, phone=OWNER, *, own=False):
         job = self.db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-        if job is None or (phone != OWNER and job["phone"] != phone):
+        if job is None or ((own or phone != OWNER) and job["phone"] != phone):
             raise Error(404, "not_found", "Job not found")
         return job
 
@@ -285,9 +386,13 @@ class Store:
             raise stale()
         if outcome is not None and job["outcome"] == outcome:
             return False
-        if job["state"] != "running" or job["expires"] <= now():
+        if (job["state"] != "running" and job["refine_state"] != "running"
+                or job["expires"] <= now()):
             raise stale()
         return True
+
+    def first_pass_waits(self):
+        return self.db.execute("SELECT 1 FROM jobs WHERE state='queued' LIMIT 1").fetchone() is not None
 
     def object(self, job):
         fields = ("id", "state", "stage", "bytes", "offset", "attempts",
@@ -295,8 +400,10 @@ class Store:
         request = json.loads(job["request"])
         result = {field: job[field] for field in fields}
         result.update({key: request[key] for key in ("name", "type", "preset")})
+        result["revision"] = revision(job)
+        result["refining"] = job["refine_state"] in {"queued", "running"}
         # NaN is not JSON; one bad metrics file must not break the phone's whole job list.
-        result["metrics"] = (json.loads(self.result(job, "metrics.json").read_bytes(),
+        result["metrics"] = (json.loads(self.published(job, "metrics.json").read_bytes(),
                                         parse_constant=lambda _: None)
                              if job["state"] == "ready" else None)
         if job["state"] == "queued":
@@ -312,23 +419,22 @@ class Store:
             raise no_space()
         if not budget:
             return
-        # Reserve every unfinished upload and count all published results.
-        total = 0
-        for job in self.db.execute("SELECT * FROM jobs"):
-            if job["state"] == "uploading" or self.source(job).exists():
-                total += job["bytes"]
-            for name in RESULTS:
-                try:
-                    total += self.result(job, name).stat().st_size
-                except FileNotFoundError:
-                    pass
+        # The reservation covers temporary files. Unfinished sources count at their announced size.
+        total = self.db.execute("SELECT COALESCE(SUM(bytes-offset),0) FROM jobs "
+                                "WHERE state='uploading'").fetchone()[0]
+        for folder in self.root.iterdir():
+            for path in folder.iterdir():
+                if not path.name.startswith(".result-"):
+                    total += path.stat().st_size
         # An announced upload already counts, so guests must leave a quarter for the owner.
         if total + projected > self.args.store_bytes * (0.75 if guest else 1):
             raise no_space()
 
     def create(self, body, phone=OWNER):
-        if set(body) != {"key", "name", "type", "preset", "sizes"}:
+        if set(body) - {"progressive"} != {"key", "name", "type", "preset", "sizes"}:
             raise bad("Expected key, name, type, preset and sizes")
+        if "progressive" in body and type(body["progressive"]) is not bool:
+            raise bad("Invalid progressive option")
         key, name, kind, preset, sizes = (body[k] for k in
                                            ("key", "name", "type", "preset", "sizes"))
         if not all(isinstance(x, str) and x.strip() for x in (key, name, kind, preset)):
@@ -378,26 +484,34 @@ class Store:
     def claim(self, body):
         presets = body.get("presets")
         if (not isinstance(presets, list) or not presets
-                or any(p not in MODEL_LIMIT for p in presets)):
+                or any(not isinstance(p, str) or p not in MODEL_LIMIT for p in presets)):
             raise bad("Expected a list of supported presets")
         with self.lock:
             self.maintain()
             jobs = self.db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY arrived, id")
-            job = next((row for row in jobs if json.loads(row["request"])["preset"] in presets),
-                       None)
+            job = next((row for row in jobs if self.pass_preset(row) in presets), None)
+            if job is None and not self.first_pass_waits():
+                jobs = self.db.execute("""
+                    SELECT * FROM jobs WHERE refine_state='queued' ORDER BY updated,id
+                """)
+                job = next((row for row in jobs if self.pass_preset(row) in presets), None)
             if job is None:
                 return None
+            refine = job["refine_state"] == "queued"
+            pass_update = ("refine_state='running', refine_attempts=refine_attempts+1" if refine
+                           else "state='running', attempts=attempts+1")
             lease = secrets.token_hex(32)
             timestamp = now()
             with self.db:
-                self.db.execute("""
-                    UPDATE jobs SET state='running', attempts=attempts+1,
+                self.db.execute(f"""
+                    UPDATE jobs SET {pass_update},
                         lease=?, expires=?, updated=?, stage=NULL, outcome=NULL,
                         error=NULL, message=NULL WHERE id=?
                 """, (lease, timestamp + self.args.lease_seconds, timestamp, job["id"]))
             request = json.loads(job["request"])
             return dict(id=job["id"], type=request["type"], sizes=request["sizes"],
-                        preset=request["preset"], attempt=job["attempts"] + 1, lease=lease)
+                        preset=self.pass_preset(job), lease=lease,
+                        attempt=job["refine_attempts" if refine else "attempts"] + 1)
 
     def check_chunk(self, job, start, end, total, length):
         if start != job["offset"] or job["state"] != "uploading":
@@ -538,7 +652,7 @@ class Handler(BaseHTTPRequestHandler):
             slots.release()
         self.reply(200, dict(offset=offset))
 
-    def download(self, file, source_hash=None):
+    def download(self, file, source_hash=None, model_revision=None):
         with file:
             model = source_hash is None
             if model:
@@ -553,6 +667,7 @@ class Handler(BaseHTTPRequestHandler):
                              "application/octet-stream")
             if model:
                 self.send_header("ETag", f'"{checksum.hexdigest()}"')
+                self.send_header("X-Model-Revision", str(model_revision))
             else:
                 self.send_header("X-Content-SHA256", source_hash)
             self.end_headers()
@@ -560,21 +675,29 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(data)
                 self.extend_deadline()
 
-    def put_result(self, job_id, lease, name):
+    def put_file(self, job_id, name, *, lease=None, phone=OWNER):
         expected = self.hash_header("X-Content-SHA256")
         store = self.store
+        link = lease is None
+        model = link or name == "model.glb"
         with store.lock:
-            job = store.job(job_id)
-            store.active(job, lease)
-            preset = json.loads(job["request"])["preset"]
-            length = self.length(MODEL_LIMIT[preset] if name == "model.glb" else MIB)
+            job = store.job(job_id, phone, own=link)
+            if link:
+                if job["state"] != "ready":
+                    raise Error(404, "not_found", "Model is not ready")
+                limit = SHARE_LIMIT
+            else:
+                store.active(job, lease)
+                limit = MODEL_LIMIT[store.pass_preset(job)] if model else MIB
+            length = self.length(limit)
             if not length:
                 raise bad("Result is empty")
             # A full upload quota must not discard a finished reconstruction.
-            store.space(length, budget=False)
+            store.space(length, budget=link)
             temp = store.folder(job) / (".result-" + secrets.token_hex(16))
             file = temp.open("xb")
             store.reserved += length
+        committed = False
         try:
             checksum = hashlib.sha256()
             remaining = length
@@ -589,23 +712,30 @@ class Handler(BaseHTTPRequestHandler):
                 if not hmac.compare_digest(checksum.hexdigest(), expected):
                     raise Error(400, "bad_hash", "Result hash does not match")
                 # The phone applies the same check and would download a bad model forever.
-                if name == "model.glb" and (
+                if model and (
                         length < 20 or header != struct.pack("<4sII", b"glTF", 2, length)):
                     raise bad("Result is not a GLB 2.0 file")
                 file.flush()
                 os.fsync(file.fileno())
             with store.lock:
-                job = store.job(job_id)
-                store.active(job, lease)
-                # The in-flight quota reservation becomes a published result.
-                target = store.result(job, name)
-                temp.replace(target)
-                sync_dir(target.parent)
+                job = store.job(job_id, phone, own=link)
+                if link:
+                    store.check_phone(phone)
+                    response = dict(path=store.publish_link(job, name, temp))
+                else:
+                    store.active(job, lease)
+                    target = store.result(job, name, job["refine_state"] == "running")
+                    temp.replace(target)
+                    sync_dir(target.parent)
+                    response = dict(ok=True)
+                store.reserved -= length
+                committed = True
         finally:
             with store.lock:
-                store.reserved -= length
+                if not committed:
+                    store.reserved -= length
                 temp.unlink(missing_ok=True)
-        self.reply(200, dict(ok=True))
+        self.reply(200, response)
 
     def worker_post(self, job_id, lease, action):
         if action in {"heartbeat", "fail"}:
@@ -622,32 +752,50 @@ class Handler(BaseHTTPRequestHandler):
                     or not isinstance(message, str) or not message):
                 raise bad("Invalid failure report")
         store = self.store
+        response = dict(ok=True)
         with store.lock:
             job = store.job(job_id)
             if store.active(job, lease, action if action != "heartbeat" else None):
                 timestamp = now()
+                refine = job["refine_state"] == "running"
                 if action == "heartbeat":
                     with store.db:
                         store.db.execute("""
                             UPDATE jobs SET expires=?, stage=COALESCE(?,stage), updated=? WHERE id=?
                         """, (timestamp + store.args.lease_seconds, stage, timestamp, job_id))
+                    if refine and store.first_pass_waits():
+                        response["yield"] = True
                 elif action == "finish":
-                    if not all(store.result(job, name).is_file() for name in RESULTS):
+                    if not all(store.result(job, name, refine).is_file() for name in RESULTS):
                         raise Error(409, "missing_results", "Both results are required")
                     try:
-                        metrics = json.loads(store.result(job, "metrics.json").read_bytes())
+                        metrics = json.loads(store.result(job, "metrics.json", refine).read_bytes())
                     except (ValueError, RecursionError):
                         raise bad("Invalid metrics JSON") from None
                     if not isinstance(metrics, dict):
                         raise bad("Expected a metrics object")
+                    request = json.loads(job["request"])
+                    next_pass = None
+                    if refine:
+                        next_pass = "finished"
+                    elif request.get("progressive") and request["preset"] != "fast":
+                        next_pass = "queued"
+                    # Both files are durable before the database points readers to the new revision.
                     with store.db:
                         store.db.execute("""
-                            UPDATE jobs SET state='ready', expires=NULL, outcome='finish',
+                            UPDATE jobs SET state='ready', refine_state=?, expires=NULL, outcome='finish',
                                 updated=? WHERE id=?
-                        """, (timestamp, job_id))
+                        """, (next_pass, timestamp, job_id))
+                    if refine:
+                        for name in RESULTS:
+                            store.result(job, name).unlink(missing_ok=True)
+                elif action == "yield":
+                    if not refine:
+                        raise bad("Only refinement may yield")
+                    store.requeue(job, timestamp, None, None, "yield")
                 else:
                     store.requeue(job, timestamp, code, message, "fail", permanent)
-        self.reply(200, dict(ok=True))
+        self.reply(200, response)
 
     def list_jobs(self, phone):
         store = self.store
@@ -677,6 +825,8 @@ class Handler(BaseHTTPRequestHandler):
     def route(self):
         method = self.command
         path = self.path
+        if path == "/s" or path.startswith("/s/"):
+            raise Error(404, "not_found", "Endpoint not found")
         if path == "/v1/redeem" and method == "POST":
             body = self.json(256)
             self.store.take_redeem_slot()
@@ -706,14 +856,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/health" and method == "GET":
             return self.reply(200, dict(ok=True))
         match = re.fullmatch(
-            r"/v1/jobs/([a-f0-9]{32})(?:/(source|model\.glb|heartbeat|finish|fail|"
+            r"/v1/jobs/([a-f0-9]{32})(?:/(source|model\.glb|heartbeat|finish|fail|yield|share|room|"
             r"results/model\.glb|results/metrics\.json))?", path)
         routes = {
             ("GET", "job"): "phone", ("DELETE", "job"): "phone",
             ("PUT", "source"): "phone", ("GET", "model.glb"): "phone",
             ("GET", "source"): "worker", ("POST", "heartbeat"): "worker",
             ("POST", "finish"): "worker", ("POST", "fail"): "worker",
+            ("POST", "yield"): "worker",
             ("PUT", "results/model.glb"): "worker", ("PUT", "results/metrics.json"): "worker",
+            ("PUT", "share"): "phone", ("PUT", "room"): "phone", ("DELETE", "share"): "phone",
         }
         job_id, action = match.groups() if match else (None, None)
         if match:
@@ -739,14 +891,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.list_jobs(phone)
         if action == "source" and method == "PUT":
             return self.upload(job_id, phone)
+        if action in {"share", "room"} and method == "PUT":
+            return self.put_file(job_id, action, phone=phone)
         lease = self.headers.get("X-Lease", "")
         if role == "worker":
             if method == "PUT":
-                return self.put_result(job_id, lease, action.split("/")[1])
+                return self.put_file(job_id, action.split("/")[1], lease=lease)
             if method == "POST":
                 return self.worker_post(job_id, lease, action)
         with store.lock:
-            job = store.job(job_id, phone)
+            job = store.job(job_id, phone, own=action == "share")
             if action == "job":
                 if method == "DELETE":
                     store.maintain()
@@ -763,10 +917,16 @@ class Handler(BaseHTTPRequestHandler):
             elif action == "model.glb":
                 if job["state"] != "ready":
                     raise Error(404, "not_found", "Model is not ready")
-                file = store.result(job, action).open("rb")
+                file = store.published(job, action).open("rb")
+            elif action == "share":
+                store.check_phone(phone)
+                store.end_link(job_id, action)
+                return self.reply(204)
         if action == "job":
             return self.reply(200, result)
-        return self.download(file, job["sha256"] if action == "source" else None)
+        if action == "source":
+            return self.download(file, source_hash=job["sha256"])
+        return self.download(file, model_revision=revision(job))
 
     def do_GET(self):
         try:
@@ -872,11 +1032,125 @@ class Server(ThreadingMixIn, HTTPServer):
                 self.next_maintenance = current + min(1, self.store.args.lease_seconds / 2)
 
 
+class SharePage:
+    def __init__(self):
+        self.template = Path(__file__).with_name("viewer.html").read_bytes()
+        script, style = (self.hash_block(tag) for tag in (b"script", b"style"))
+        self.csp = ("default-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
+                    f"form-action 'none'; script-src {script}; style-src {style}; connect-src 'self'")
+
+    def hash_block(self, tag):
+        block = self.template.split(b"<" + tag + b">", 1)[1].split(b"</" + tag + b">", 1)[0]
+        return "'sha256-" + base64.b64encode(hashlib.sha256(block).digest()).decode("ascii") + "'"
+
+    def render(self, name):
+        return self.template.replace(b"{{NAME}}", escape(name).encode("utf-8", "replace"))
+
+
+class ShareHandler(BaseHTTPRequestHandler):
+    ended_page = ('<!doctype html><html lang="id"><meta charset="utf-8">'
+                  '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                  '<title>Tautan berakhir</title><p>Tautan ini sudah berakhir.</p>').encode()
+
+    def log_message(self, *_):
+        pass
+
+    def headers_for(self, status, mime, size):
+        if self.request_version == "HTTP/0.9":
+            self.request_version = "HTTP/1.0"
+        self.send_response(status)
+        self.send_header("Connection", "close")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Robots-Tag", "noindex")
+        if mime == "text/html; charset=utf-8":
+            self.send_header("Content-Security-Policy", self.server.page.csp)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(size))
+        self.end_headers()
+
+    def html(self, status, body):
+        self.headers_for(status, "text/html; charset=utf-8", len(body))
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def send_error(self, code, message=None, explain=None):
+        self.html(404, self.ended_page)
+
+    def do_GET(self):
+        match = re.fullmatch(r"/s/([a-zA-Z0-9_-]{43})(/model\.glb)?", self.path)
+        if match is None or self.requestline.split()[1] != self.path:
+            return self.send_error(404)
+        token, model = match.groups()
+        content = self.server.store.public_link(token, model)
+        if content is None:
+            return self.send_error(404)
+        if not model:
+            return self.html(200, self.server.page.render(content))
+        with content:
+            self.headers_for(200, "model/gltf-binary", os.fstat(content.fileno()).st_size)
+            for data in iter(lambda: content.read(PUMP), b""):
+                self.wfile.write(data)
+                self.server.extend(self.request)
+
+
+class ShareServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+    request_queue_size = SHARE_CLIENTS
+
+    def __init__(self, args, store):
+        self.store = store
+        self.page = SharePage()
+        self.active = {}
+        self.active_lock = threading.Lock()
+        super().__init__((args.bind, args.share_port), ShareHandler)
+
+    def extend(self, request):
+        with self.active_lock:
+            self.active[request] = time.monotonic() + SHARE_TIMEOUT
+
+    def process_request(self, request, address):
+        with self.active_lock:
+            if len(self.active) >= SHARE_CLIENTS:
+                self.shutdown_request(request)
+                return
+            self.active[request] = time.monotonic() + SHARE_TIMEOUT
+        request.settimeout(SHARE_TIMEOUT)
+        try:
+            super().process_request(request, address)
+        except Exception:
+            with self.active_lock:
+                self.active.pop(request, None)
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            with self.active_lock:
+                self.active.pop(request, None)
+
+    def handle_error(self, request, address):
+        pass
+
+    def service_actions(self):
+        timestamp = time.monotonic()
+        with self.active_lock:
+            for request, deadline in self.active.items():
+                if timestamp >= deadline:
+                    try:
+                        request.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8443)
+    parser.add_argument("--share-port", type=int, help="Enable the separate plain HTTP share listener")
     parser.add_argument("--lease-seconds", type=float, default=300)
     parser.add_argument("--retention-seconds", type=float, default=48 * 3600)
     parser.add_argument("--upload-seconds", type=float, default=7 * 24 * 3600)
@@ -894,8 +1168,16 @@ def main():
         parser.error("Invalid limits")
     os.umask(0o077)
     with Server(args) as server:
-        print(f"HTTPS listening on port {server.server_port}", flush=True)
-        server.serve_forever(poll_interval=0.1)
+        share = ShareServer(args, server.store) if args.share_port is not None else None
+        try:
+            print(f"HTTPS listening on port {server.server_port}", flush=True)
+            if share:
+                print(f"Share HTTP listening on port {share.server_port}", flush=True)
+                threading.Thread(target=share.serve_forever, args=(0.1,), daemon=True).start()
+            server.serve_forever(poll_interval=0.1)
+        finally:
+            if share:
+                share.server_close()
 
 
 if __name__ == "__main__":

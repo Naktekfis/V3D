@@ -38,6 +38,10 @@ class LeaseLost(Exception):
     pass
 
 
+class LeaseYield(Exception):
+    pass
+
+
 class APIError(Exception):
     def __init__(self, status, code):
         self.status = status
@@ -90,7 +94,8 @@ class Client:
                         code = json.loads(response.read(PUMP)).get("error")
                     except (ValueError, AttributeError):
                         code = None
-                    if response.status == 409 and code == "stale_lease":
+                    if (response.status == 409 and code == "stale_lease"
+                            or response.status == 404 and lease and path.startswith("/jobs/")):
                         raise LeaseLost()
                     raise APIError(response.status, code)
                 yield response
@@ -120,14 +125,17 @@ class JobLease:
         self.stopping = stopping
         self.done = threading.Event()
         self.lost = threading.Event()
+        self.yielded = threading.Event()
         self.stage = None
         self.changed = threading.Event()
         self.deadline = starting + args.lease_seconds
         self.thread = threading.Thread(target=self.keep_alive, daemon=True)
 
-    def check(self):
+    def check(self, yielding=False):
         if self.stopping.is_set() or self.lost.is_set() or elapsed() >= self.deadline:
             raise LeaseLost()
+        if not yielding and self.yielded.is_set():
+            raise LeaseYield()
 
     def keep_alive(self):
         due = 0
@@ -137,9 +145,12 @@ class JobLease:
                 started = elapsed()
                 if started >= due or self.changed.is_set():
                     self.changed.clear()
-                    self.client.call("POST", self.path + "/heartbeat", {"stage": self.stage},
-                                     self.token)
+                    reply = self.client.call("POST", self.path + "/heartbeat", {"stage": self.stage},
+                                             self.token)
                     self.deadline = started + self.args.lease_seconds
+                    if reply and reply.get("yield") is True:
+                        self.yielded.set()
+                        return
                     due = started + self.args.heartbeat_seconds
             except NETWORK_ERRORS + (APIError,):
                 due = elapsed() + min(2, self.args.heartbeat_seconds)
@@ -149,7 +160,7 @@ class JobLease:
             self.changed.wait(min(0.25, self.args.heartbeat_seconds))
 
     def terminal(self, action, body=None):
-        self.check()
+        self.check(yielding=action == "yield")
         for attempt in range(2):
             try:
                 self.client.call("POST", self.path + "/" + action, body, self.token)
@@ -326,6 +337,8 @@ def run_job(lease, workspace):
             lease.terminal("finish")
         else:
             lease.terminal("fail", failure(output, result == 2))
+    except LeaseYield:
+        lease.terminal("yield")
     finally:
         lease.done.set()
         lease.changed.set()

@@ -33,8 +33,8 @@ android {
         applicationId = "id.v3d.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.0-beta5"
+        versionCode = 7
+        versionName = "2.0-beta1"
 
         mapOf(
             "SERVER_URL" to "server.url",

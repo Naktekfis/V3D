@@ -46,13 +46,13 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
         if (item.deleting && !item.remoteStarted) {
             return if (store.delete(id)) Result.success() else Result.retry()
         }
-        if (!item.deleting && item.state in listOf("ready", "failed")) return Result.success()
+        if (!item.needsSync) return Result.success()
         val deadline = SystemClock.elapsedRealtime() + TimeUnit.MINUTES.toMillis(8)
         try {
             val settings = Access.enter(applicationContext)
             if (settings == null) {
                 mark(item, "unconfigured", "${notAllowed.first} ${notAllowed.second}")
-                return Result.success()
+                return if (item.state == "ready" && !item.deleting) Result.retry() else Result.success()
             }
             val server = Server(applicationContext, settings)
             if (!item.remoteStarted) {
@@ -62,7 +62,9 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
             if (item.remoteId.isEmpty()) {
                 val reply = server.json("/jobs", "POST", JSONObject()
                     .put("key", item.id).put("name", item.name).put("type", item.type)
-                    .put("sizes", JSONArray(item.sizes)).put("preset", item.preset))
+                    .put("sizes", JSONArray(item.sizes)).put("preset", item.preset).apply {
+                        if (item.progressive) put("progressive", true)
+                    })
                 val remote = reply.getString("id")
                 if (!remote.matches(Regex("[A-Za-z0-9_-]{1,128}")) ||
                     reply.getInt("chunk_bytes") != CHUNK_BYTES) throw InvalidResponse()
@@ -74,6 +76,7 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
             val path = "/jobs/${item.remoteId}"
             if (item.deleting) return deleteRemote(server, path, item)
             var remote = server.json(path)
+            if (item.state == "ready" && remote.getString("state") != "ready") throw InvalidResponse()
             if (remote.getString("state") == "uploading") {
                 val source = store.files(id)
                 if (source.map(File::length) != item.sizes) {
@@ -128,7 +131,7 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
                 }
                 "ready" -> {
                     if (store.item(id)?.deleting == true) return Result.retry()
-                    finish(server, item, remote.optJSONObject("metrics") ?: JSONObject(), settings)
+                    finish(server, item, remote, settings)
                 }
                 else -> throw InvalidResponse()
             }
@@ -136,8 +139,12 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
             mark(item, "waiting_network")
         } catch (_: SSLHandshakeException) {
             mark(item, "blocked", "${notAllowed.first} ${notAllowed.second}")
-            return Result.success()
+            return if (item.state == "ready") Result.retry() else Result.success()
         } catch (error: ServerError) {
+            if (error.status == 404 && item.state == "ready" && !item.deleting) {
+                store.change(id) { it.copy(refining = false) }
+                return if (store.item(id)?.deleting == true) Result.retry() else Result.success()
+            }
             val terminal = error.status in listOf(400, 401, 403, 404, 409, 413, 416)
             val state = when (error.status) {
                 401, 403 -> "blocked"
@@ -145,7 +152,7 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
                 else -> if (terminal) "failed" else "server_error"
             }
             mark(item, state, error.display())
-            return if (terminal) Result.success() else Result.retry()
+            return if (terminal && item.state != "ready") Result.success() else Result.retry()
         } catch (_: InvalidResponse) {
             mark(item, "server_error", "Sedang ada gangguan. Aplikasi akan mencoba lagi.")
         } catch (_: JSONException) {
@@ -181,13 +188,20 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
         return if (store.delete(item.id)) Result.success() else Result.retry()
     }
 
-    private fun finish(server: Server, item: Item, metrics: JSONObject, settings: Settings): Result {
+    private fun finish(server: Server, item: Item, remote: JSONObject, settings: Settings): Result {
+        val revision = remote.optInt("revision").takeIf { it > 0 }
+        val refining = revision != null && remote.optBoolean("refining")
+        val decision = revisionDecision(item, revision, refining)
+        if (decision == RevisionDecision.STOP || decision == RevisionDecision.WAIT) {
+            store.change(item.id) { it.copy(refining = refining) }
+            return if (decision == RevisionDecision.WAIT || store.item(item.id)?.deleting == true) Result.retry() else Result.success()
+        }
+        val metrics = remote.optJSONObject("metrics") ?: JSONObject()
         mark(item, "downloading", offset = item.total)
-        val model = store.model(item.id)
-        val partial = File(model.parentFile, "${item.id}.part")
+        val partial = store.partial(item.id)
         var expected = 0L
         try {
-            server.model(item.remoteId, if (item.preset == "detail") MODEL_LIMIT else 4L * 1024 * 1024) { length, input ->
+            server.model(item.remoteId, if (item.preset == "detail") MODEL_LIMIT else 4L * 1024 * 1024, revision) { length, input ->
                 expected = length
                 if (applicationContext.filesDir.usableSpace < length + FREE_RESERVE) throw StorageFull()
                 FileOutputStream(partial).use { output ->
@@ -208,24 +222,24 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
                 if (partial.length() != length) throw InvalidResponse()
             }
             if (!hasGlbHeader(partial) || metrics.optLong("glb_bytes", expected) != expected) throw InvalidResponse()
-            if (!partial.renameTo(model)) throw StorageFull()
+            if (isStopped || Settings.read(applicationContext) != settings) return Result.retry()
+            val (saved, first) = store.publish(item.id, partial, ModelResult(revision ?: 0, expected, metrics, ""), refining)
+                ?: return Result.retry()
+            if (first && !saved.deleting) notifyReady(saved)
+            return if (saved.refining || saved.deleting) Result.retry() else Result.success()
         } catch (_: StorageFull) {
             mark(item, "device_full", "Ruang penyimpanan HP tidak cukup. Kosongkan ruang.")
             return Result.retry()
         } finally {
             partial.delete()
         }
-        val saved = store.change(item.id) {
-            it.copy(state = "ready", offset = it.total, modelBytes = expected, message = "", metrics = metrics)
-        }
-        if (saved != null && !saved.deleting) notifyReady(saved)
-        return if (saved?.deleting == true) Result.retry() else Result.success()
     }
 
     private fun mark(item: Item, state: String, message: String = "", stage: String = "", offset: Long? = null,
                      ahead: Int = -1) {
         store.change(item.id) {
-            it.copy(state = state, message = message, stage = stage, offset = offset ?: it.offset, ahead = ahead)
+            if (it.state == "ready" && !it.deleting) it
+            else it.copy(state = state, message = message, stage = stage, offset = offset ?: it.offset, ahead = ahead)
         }
     }
 
@@ -321,4 +335,14 @@ internal fun readChunk(files: List<File>, sizes: List<Long>, offset: Long, lengt
 internal fun hasGlbHeader(file: File): Boolean = RandomAccessFile(file, "r").use {
     it.length() >= 20 && it.readInt() == 0x676c5446 && it.readInt() == 0x02000000 &&
         Integer.reverseBytes(it.readInt()).toLong() == it.length()
+}
+
+internal enum class RevisionDecision { FIRST, REPLACE, KEEP_TIDIED, WAIT, STOP }
+
+internal fun revisionDecision(item: Item, revision: Int?, refining: Boolean): RevisionDecision = when {
+    item.state != "ready" || item.modelBytes <= 0 -> RevisionDecision.FIRST
+    revision != null && revision > item.latestRevision ->
+        if (item.tidy != null) RevisionDecision.KEEP_TIDIED else RevisionDecision.REPLACE
+    refining -> RevisionDecision.WAIT
+    else -> RevisionDecision.STOP
 }

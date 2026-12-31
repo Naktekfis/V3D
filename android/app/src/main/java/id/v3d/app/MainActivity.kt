@@ -2,8 +2,12 @@ package id.v3d.app
 
 import android.Manifest
 import android.app.Activity
+import android.app.Dialog
 import android.app.NotificationManager
+import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
@@ -37,9 +41,11 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
@@ -51,12 +57,15 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import org.json.JSONObject
 import javax.net.ssl.SSLHandshakeException
 
 @ExperimentalCamera2Interop
-internal class Quality(val id: Int, val preset: String, val label: String, val meaning: String)
-
 class MainActivity : Activity() {
     private lateinit var store: Store
     private lateinit var look: Look
@@ -77,8 +86,17 @@ class MainActivity : Activity() {
     private var model: ModelView? = null
     private var polled = 0L
     private var nameInput: EditText? = null
-    private var presetInput: RadioGroup? = null
     private var cameraMode = "video"
+    private var modelWork: Future<*>? = null
+    private var busyProgress: ProgressBar? = null
+    private var busyLabel: TextView? = null
+    private var workToken = 0L
+    private var tidyPreview: Future<*>? = null
+    private var tidyValue: (() -> Tidy)? = null
+    private var tidySource: String? = null
+    private var leaveTidy: ((() -> Unit) -> Unit)? = null
+    private var printSheet: Dialog? = null
+    private var stickerFallback: (() -> Unit)? = null
     private val refresh = object : Runnable {
         override fun run() {
             if (!active) return
@@ -96,6 +114,7 @@ class MainActivity : Activity() {
         look = Look(this)
         sprites = Sprites(applicationContext, store)
         config = Configuration(resources.configuration)
+        store.prune()
         store.assignLooks()
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT < 35) {
@@ -108,17 +127,18 @@ class MainActivity : Activity() {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
         if (Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
-        store.all().filter {
-            it.deleting || it.state !in listOf("ready", "failed")
-        }.sortedBy(Item::created).forEach { SyncWorker.schedule(this, it.id) }
+        store.all().filter(Item::needsSync).sortedBy(Item::created).forEach { SyncWorker.schedule(this, it.id) }
 
         val target = intent.getStringExtra("openModel") ?: savedInstanceState?.getString("selected")
         val draft = usableDraft()
         if (target != null && target.matches(Regex("[a-f0-9-]{36}")) && store.item(target) != null) {
-            openItem(target)
+            val item = store.item(target)
+            val edits = savedInstanceState?.getString("tidy")?.let { readTidy(JSONObject(it)) }
+            if (item != null && edits != null && savedInstanceState.getString("tidySource") == item.modelFile) {
+                showTidy(item, edits)
+            } else openItem(target)
         } else if (draft != null) {
-            showName(draft, "", savedInstanceState?.getString("name").orEmpty(),
-                qualityOf(savedInstanceState?.getString("quality")))
+            showName(draft, "", savedInstanceState?.getString("name").orEmpty())
         } else if (savedInstanceState?.getString("page") == "settings") {
             showSettings()
         } else if (savedInstanceState?.getString("page") == "capture") {
@@ -131,7 +151,10 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         val id = intent.getStringExtra("openModel") ?: return
-        if (id.matches(Regex("[a-f0-9-]{36}")) && !captureBusy()) openItem(id)
+        if (id.matches(Regex("[a-f0-9-]{36}")) && !captureBusy()) {
+            val open = { openItem(id) }
+            leaveTidy?.invoke(open) ?: open()
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -139,7 +162,8 @@ class MainActivity : Activity() {
         outState.putString("selected", selected)
         outState.putString("cameraMode", cameraMode)
         outState.putString("name", nameInput?.text?.toString())
-        outState.putString("quality", presetInput?.let { chosenQuality(it).preset })
+        outState.putString("tidy", tidyValue?.invoke()?.json()?.toString())
+        outState.putString("tidySource", tidySource)
         super.onSaveInstanceState(outState)
     }
 
@@ -162,6 +186,9 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        printSheet?.dismiss()
+        cancelModelWork()
+        tidyPreview?.cancel(true)
         sheet?.dismiss()
         model?.pause()
         capture?.close()
@@ -199,6 +226,7 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         when (page) {
             "capture" -> leaveCapture()
+            "tidy" -> leaveTidy?.invoke { selected?.let(::openItem) }
             "home", "opening" -> super.onBackPressed()
             else -> showHome()
         }
@@ -261,6 +289,15 @@ class MainActivity : Activity() {
 
     /** Forgets the page on screen; every page calls this before it builds its views. */
     private fun leave() {
+        printSheet?.dismiss()
+        printSheet = null
+        cancelModelWork()
+        tidyPreview?.cancel(true)
+        tidyPreview = null
+        tidyValue = null
+        tidySource = null
+        leaveTidy = null
+        stickerFallback = null
         cues.removeCallbacksAndMessages(null)
         capture?.close()
         capture = null
@@ -268,7 +305,6 @@ class MainActivity : Activity() {
         model?.pause()
         model = null
         nameInput = null
-        presetInput = null
         selected = null
         arrange = {}
         update = {}
@@ -583,11 +619,13 @@ class MainActivity : Activity() {
                 line.text = words
                 card.contentDescription = "${now.name}, $words"
             }
-            val wanted = if (ready) now.id else mascotFor(now.state, now.stage)
+            val wanted = if (ready) "${now.id}:${now.displayedFile}" else mascotFor(now.state, now.stage)
             if (picture != wanted) {
                 picture = wanted
                 val show = { image: Bitmap -> if (picture == wanted) art.picture = image }
-                if (ready) sprites.item(now.id, show) else sprites.mascot(wanted, show)
+                if (ready) {
+                    if (!store.requestSprite(now) { sprites.item(now.id, show) }) picture = ""
+                } else sprites.mascot(wanted, show)
             }
         }
     }
@@ -618,7 +656,7 @@ class MainActivity : Activity() {
             .apply { visibility = View.INVISIBLE }
         val bar = header("Rekam benda", WHITE, flash).apply { setBackgroundColor(CAMERA_SCRIM) }
         val title = bar.getChildAt(1) as TextView
-        val ring = RingView(this).apply { visibility = if (mode == "video") View.VISIBLE else View.INVISIBLE }
+        val ring = CaptureRing(this).apply { visibility = if (mode == "video") View.VISIBLE else View.INVISIBLE }
         val hint = look.text("Membuka kamera…", 21, WHITE, 700).apply {
             gravity = Gravity.CENTER
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
@@ -686,7 +724,7 @@ class MainActivity : Activity() {
             title.text = state.title.ifEmpty { if (mode == "video") "Rekam benda" else "Foto detail" }
             time.text = state.time
             time.visibility = if (state.time.isEmpty()) View.GONE else View.VISIBLE
-            ring.show(state.part, state.leftward)
+            ring.show(state.part, state.leftward, state.segments, state.headingPart)
             if (state.lap > lap && lap > 0) shutter.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             lap = state.lap
             shutter.isEnabled = state.canStart || state.busy && state.canFinish
@@ -717,13 +755,13 @@ class MainActivity : Activity() {
     }
 
     private fun showGuide() = ask("Cara merekam", """
-        1. Taruh benda di tempat terang dan jangan digeser. Sisakan sedikit ruang di sekelilingnya.
+        Taruh benda di tempat terang. Sisakan ruang di sekelilingnya.
 
-        2. Putaran pertama: tahan HP agak rendah, hampir setinggi benda. Kelilingi pelan, sekitar 30 detik, dengan seluruh benda terlihat.
+        Tahan HP agak rendah. Arahkan kamera ke bawah sekitar 15 sampai 25 derajat, sampai sisi atas benda terlihat tipis.
 
-        3. Putaran kedua: angkat HP lebih tinggi supaya bagian atasnya ikut terlihat.
+        Kelilingi pelan satu putaran dengan seluruh benda terlihat. Kalau perlu, ulangi pada ketinggian yang sama.
 
-        Punya alas cetak V3D? Tidak perlu berkeliling. Tahan HP di tempat, lalu putar alasnya pelan bersama bendanya. HP cukup di satu ketinggian: agak rendah, sampai sisi atas benda hanya terlihat tipis. Alas lain tidak bisa dipakai begini.
+        Kalau memakai alas cetak V3D, tahan HP tetap di tempat dan putar alas bersama bendanya pelan dua atau tiga putaran.
 
         Alas bermotif seperti koran membantu. Benda bening atau mengilap lebih sulit dibaca.
         """.trimIndent(), Choice("Mengerti", Choice.Kind.MAIN))
@@ -767,7 +805,7 @@ class MainActivity : Activity() {
         return final.takeIf { partial.length() <= JOB_LIMIT && videoDuration(partial) > 0 && partial.renameTo(final) }
     }
 
-    private fun showName(draft: Draft, note: String, previous: String = "", quality: Quality = qualityOf(null)) {
+    private fun showName(draft: Draft, note: String, previous: String = "") {
         leave()
         val body = column().apply { addView(header("Simpan", theme.text)) }
         val content = scroll(body)
@@ -786,10 +824,6 @@ class MainActivity : Activity() {
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         files.firstOrNull()?.let { snapshot(draft, it) { image -> art.picture = image } }
         if (note.isNotBlank()) content.addView(look.text(note, 15).apply { setPadding(0, dp(12), 0, 0) })
-        if (note.isBlank() && draft.type == "video" && duration < 40_000) {
-            content.addView(look.text("Videonya kurang dari 40 detik. Rekaman yang lebih lama memperlihatkan lebih banyak sisi.",
-                15, theme.danger).apply { setPadding(0, dp(12), 0, 0) })
-        }
         val name = field(content, "Nama benda", previous, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES)
         nameInput = name
         name.filters = arrayOf(android.text.InputFilter.LengthFilter(100))
@@ -799,14 +833,6 @@ class MainActivity : Activity() {
             setPadding(0, dp(6), 0, 0)
         }
         content.addView(missing)
-        content.addView(look.text("Kualitas", 15, theme.muted, 600).apply { setPadding(0, dp(16), 0, dp(6)) })
-        val meaning = look.text("", 15, theme.muted).apply { setPadding(0, dp(6), 0, dp(12)) }
-        val presets = segments(QUALITIES.map { it.label to it.id }, quality.id,
-            theme.surface, theme.text, theme.main, theme.onMain) { id -> meaning.text = QUALITIES.first { it.id == id }.meaning }
-        presetInput = presets
-        meaning.text = quality.meaning
-        content.addView(presets, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        content.addView(meaning)
         content.addView(look.button("Simpan dan kirim") {
             val title = name.text.toString().trim()
             if (title.isEmpty()) {
@@ -815,7 +841,7 @@ class MainActivity : Activity() {
                 return@button
             }
             try {
-                val item = store.saveDraft(draft, title, chosenQuality(presets).preset)
+                val item = store.saveDraft(draft, title)
                 SyncWorker.schedule(this, item.id)
                 showHome()
                 askNotifications()
@@ -943,7 +969,7 @@ class MainActivity : Activity() {
         item.deleting -> null
         item.state in listOf("failed", "server_error", "server_full") -> "Rekam ulang" to { openCamera(item.type) }
         item.state == "ready" -> "Unduh lagi" to {
-            store.change(item.id) { it.copy(state = "waiting", modelBytes = 0) }
+            store.change(item.id) { it.copy(state = "waiting", modelBytes = 0, tidy = null, tidyFile = "", tidiedSize = emptyList(), better = null) }
             SyncWorker.schedule(this, item.id, replace = true)
             update()
         }
@@ -983,12 +1009,12 @@ class MainActivity : Activity() {
         leave()
         selected = first.id
         getSystemService(NotificationManager::class.java).cancel(first.id.hashCode())
-        val item = store.item(first.id) ?: first
+        val item = first
         val body = LinearLayout(this)
-        val display = ModelView(this, stageOf(item), hopping = false, { Glb(store.model(item.id)) }) {
+        val display = ModelView(this, stageOf(item), hopping = false, { Glb(store.model(item)) }) {
             ask("Model tidak bisa dibuka", "Berkasnya mungkin rusak. Coba unduh lagi.",
                 Choice("Unduh lagi", Choice.Kind.MAIN) {
-                    store.change(item.id) { it.copy(state = "waiting", modelBytes = 0) }
+                    store.change(item.id) { it.copy(state = "waiting", modelBytes = 0, tidy = null, tidyFile = "", tidiedSize = emptyList(), better = null) }
                     SyncWorker.schedule(this, item.id, replace = true)
                     openItem(item.id)
                 }, Choice("Kembali ke koleksi") { showHome() })
@@ -1003,15 +1029,25 @@ class MainActivity : Activity() {
             body.setBackgroundColor(stage.wall)
             display.paint(stage)
             bar.removeAllViews()
-            bar.addView(header(item.name, stage.text, look.iconButton(Icon.SHARE, "Bagikan model", stage.text) { share(item) }))
+            bar.addView(header(item.name, stage.text,
+                look.iconButton(Icon.SHARE, "Bagikan", stage.text) { showShare(item, display) },
+                look.iconButton(Icon.MORE, "Lainnya", stage.text) { if (modelWork == null) showMenu(item) }))
         }
         paint(stageOf(item))
         // A large object reaches behind the title, which would then be hard to read.
         display.onZoom = { large -> (bar.getChildAt(0) as LinearLayout).getChildAt(1).animate().alpha(if (large) 0f else 1f) }
 
+        val version = look.text("", 14, theme.muted).apply {
+            gravity = Gravity.CENTER
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        val use = look.quiet("Pakai") { useBetter(item) }
         val panel = column().apply {
             gravity = Gravity.CENTER_HORIZONTAL
-            Measure.of(item.metrics)?.let { measure ->
+            addView(version)
+            addView(use)
+            addBusy(this)
+            measureOf(item)?.let { measure ->
                 addView(look.text(listOfNotNull(measure.size, measure.volume?.let { "sekitar $it".replace(' ', '\u00a0') }).joinToString(" · "), 17, theme.text, 600).apply {
                     gravity = Gravity.CENTER
                     minHeight = dp(48)
@@ -1046,8 +1082,10 @@ class MainActivity : Activity() {
                 if (display.animated) it.isSelected = !it.isSelected
             }.apply { isSelected = display.animated }
             if (display.animated) tools += tool(Icon.HOP, "Lompat") { display.hop() }
-            tools += tool(Icon.PHOTO, "Potret") { photograph(item, display) }
-            tools += tool(Icon.MORE, "Lainnya") { store.item(item.id)?.let(::showMenu) }
+            tools += tool(Icon.TIDY, "Rapikan") {
+                if (modelWork == null) showTidy(item.copy(look = store.item(item.id)?.look ?: item.look))
+            }
+            tools += tool(Icon.ROOM, "Ruangan") { showRoom(item) }
             // Large text does not fit four in a row.
             tools.chunked(if (resources.configuration.fontScale > 1.4f) 2 else 4).forEach { part ->
                 addView(look.row().apply {
@@ -1055,7 +1093,14 @@ class MainActivity : Activity() {
                 }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             }
         }
-        val scroll = ScrollView(this).apply {
+        val scroll = object : ScrollView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val height = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.AT_MOST) {
+                    MeasureSpec.makeMeasureSpec((MeasureSpec.getSize(heightMeasureSpec) * 0.58f).toInt(), MeasureSpec.AT_MOST)
+                } else heightMeasureSpec
+                super.onMeasure(widthMeasureSpec, height)
+            }
+        }.apply {
             isFillViewport = true
             setBackgroundColor(theme.background)
             addView(panel)
@@ -1075,11 +1120,218 @@ class MainActivity : Activity() {
                 if (wide) MATCH_PARENT else WRAP_CONTENT)
             pad()
         }
+        update = {
+            val current = store.item(item.id)
+            val better = current != null && (current.better != null || current.revision > item.revision)
+            val line = when {
+                better -> "Versi lebih bagus sudah ada"
+                current?.refining == true -> "Versi lebih bagus sedang dibuat"
+                else -> ""
+            }
+            if (version.text != line) version.text = line
+            version.visibility = if (line.isEmpty()) View.GONE else View.VISIBLE
+            use.visibility = if (better) View.VISIBLE else View.GONE
+        }
         open("model", theme.background, true, body) {
             bars = it
             arrange(wide)
         }
         WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightNavigationBars = !look.dark
+    }
+
+    private fun measureOf(item: Item): Measure? = Measure.of(item.metrics)?.let { measure ->
+        if (item.tidiedSize.size == 3) measure.tidied(item.tidiedSize, item.tidy?.hasCut == true) else measure
+    }
+
+    private fun useBetter(shown: Item) {
+        if (modelWork != null) return
+        val current = store.item(shown.id) ?: return
+        fun apply() {
+            try {
+                store.useBetter(shown.id)?.let(::showModel)
+            } catch (_: IOException) {
+                tell("Versi baru belum bisa dipakai", "Coba lagi sebentar lagi.")
+            }
+        }
+        if (current.better != null && shown.tidy != null) {
+            ask("Pakai versi lebih bagus?", "Kalau memakai versi ini, kamu perlu merapikan benda lagi.",
+                Choice("Pakai", Choice.Kind.MAIN, ::apply), Choice("Nanti saja"))
+        } else apply()
+    }
+
+    private fun showTidy(item: Item, restored: Tidy? = null) {
+        leave()
+        selected = item.id
+        tidySource = item.modelFile
+        val saved = item.tidy ?: originalTidy
+        var tidy = restored ?: saved
+        tidyValue = { tidy }
+        val stage = stageOf(item)
+        val original = store.original(item)
+        val display = ModelView(this, stage, hopping = false, { Glb(original) }, editing = true) {
+            tell("Model belum bisa dibuka", "Kembali ke benda ini, lalu coba lagi.")
+        }
+        model = display
+        val body = column()
+        val place = FrameLayout(this).apply {
+            setBackgroundColor(stage.wall)
+            addView(display, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(header("Rapikan", stage.text), FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+        val controls = column().apply { setPadding(dp(16), dp(8), dp(16), dp(12)) }
+        val options = column()
+        val actions = column()
+        val issue = look.text("", 14, theme.danger).apply {
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        controls.addView(issue)
+        addBusy(controls)
+        val scroller = ScrollView(this).apply { addView(controls) }
+        body.addView(place, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        body.addView(scroller, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        arrange = { landscape ->
+            body.orientation = if (landscape) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            for (part in listOf(place, scroller)) {
+                part.layoutParams = if (landscape) LinearLayout.LayoutParams(0, MATCH_PARENT, 1f)
+                    else LinearLayout.LayoutParams(MATCH_PARENT, 0, if (part === place) 1f else 1.2f)
+            }
+        }
+
+        var applied = originalTidy
+        var geometrySource: Mesh? = null // accessed on the I/O executor only
+        fun geometry(tidy: Tidy): Mesh {
+            val mesh = geometrySource ?: readMesh(original.readBytes()).also { geometrySource = it }
+            return mesh.tidied(tidy)
+        }
+        fun refreshPreview() {
+            display.brighten(tidy.light)
+            val next = tidy.copy(light = 1f)
+            if (tidyPreview != null || modelWork != null || next == applied) return
+            tidyPreview = io.submit {
+                val result = runCatching { if (next == originalTidy) Glb(original) else Glb(geometry(next).glb()) }
+                main.post {
+                    if (model !== display) return@post
+                    tidyPreview = null
+                    if (next == tidy.copy(light = 1f)) {
+                        applied = next
+                        showPreviewResult(result, display, issue)
+                    } else refreshPreview()
+                }
+            }
+        }
+
+        var mode = 0
+        var side = CutSide.BOTTOM
+        fun slider(label: String, end: Int, start: Int, text: (Int) -> String, change: (SeekBar, Int) -> Unit) {
+            val title = look.text("$label  ${text(start)}", 15, theme.text, 600)
+            options.addView(title)
+            options.addView(SeekBar(this).apply {
+                max = end
+                progress = start
+                minimumHeight = dp(48)
+                contentDescription = label
+                progressTintList = ColorStateList.valueOf(theme.main)
+                thumbTintList = ColorStateList.valueOf(theme.main)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onStartTrackingTouch(bar: SeekBar) = Unit
+                    override fun onStopTrackingTouch(bar: SeekBar) = Unit
+                    override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
+                        if (fromUser && modelWork == null) {
+                            change(bar, value)
+                            title.text = "$label  ${text(bar.progress)}"
+                            refreshPreview()
+                        }
+                    }
+                })
+            }, LinearLayout.LayoutParams(MATCH_PARENT, dp(48)))
+        }
+        fun drawControls() {
+            options.removeAllViews()
+            when (mode) {
+                0 -> {
+                    options.addView(look.quiet("Sisi ${side.label}") {
+                        if (modelWork != null) return@quiet
+                        ask("Pilih sisi yang dipotong", "", *CutSide.entries.map { choice ->
+                            Choice(choice.label) { side = choice; drawControls() }
+                        }.toTypedArray())
+                    })
+                    slider("Bagian dipotong", (side.maximum(tidy) * 100).roundToInt().coerceAtLeast(0),
+                        (side.amount(tidy) * 100).roundToInt(), { "$it%" }) { _, value -> tidy = side.apply(tidy, value / 100f) }
+                }
+                1 -> {
+                    fun tilt(label: String, degrees: Float, change: (Float) -> Unit) {
+                        slider(label, 90, degrees.roundToInt() + 45, { "${it - 45}°" }) { bar, value ->
+                            val snapped = (value - 45).takeUnless { abs(it) <= 2 } ?: 0
+                            if (snapped == 0) bar.progress = 45
+                            change(snapped.toFloat())
+                        }
+                    }
+                    tilt("Miring depan dan belakang", tidy.tiltX) { tidy = tidy.copy(tiltX = it) }
+                    tilt("Miring kiri dan kanan", tidy.tiltZ) { tidy = tidy.copy(tiltZ = it) }
+                }
+                else -> slider("Kecerahan", 130, (tidy.light * 100).roundToInt() - 50, { "${it + 50}%" }) { _, value ->
+                    tidy = tidy.copy(light = (value + 50) / 100f)
+                }
+            }
+        }
+        controls.addView(segments(listOf("Potong" to 1001, "Tegakkan" to 1002, "Terang" to 1003), 1001,
+            theme.surface, theme.text, theme.main, theme.onMain) {
+            mode = it - 1001
+            drawControls()
+        }.apply {
+            (0 until childCount).forEach { getChildAt(it).setPadding(dp(4), dp(6), dp(4), dp(6)) }
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        controls.addView(options)
+        controls.addView(actions)
+        drawControls()
+        actions.addView(look.button("Simpan") {
+            val chosen = tidy
+            modelTask("Menyimpan hasil rapikan", work = {
+                val details = chosen.takeUnless { it == originalTidy }
+                val partial = details?.let { File.createTempFile("${item.id}-", ".part", original.parentFile) }
+                try {
+                    val mm = if (details != null && partial != null) {
+                        val clean = geometry(details)
+                        val rawHeight = geometry(originalTidy).dimensions()[1]
+                        val scale = Measure.of(item.metrics)?.heightMm?.div(rawHeight)?.toFloat()
+                        val bytes = clean.glb(jpeg = litJpeg(clean.jpeg, details.light))
+                        if (bytes.size > MODEL_LIMIT) throw ModelTooLarge()
+                        FileOutputStream(partial).use { output -> output.write(bytes); output.fd.sync() }
+                        if (scale != null && scale.isFinite() && scale > 0f) clean.dimensions().map { it * scale } else emptyList()
+                    } else emptyList()
+                    if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                    store.saveTidy(item, details, mm, partial) ?: throw IOException()
+                } finally {
+                    partial?.delete()
+                }
+            }, done = ::showModel)
+        })
+        actions.addView(look.quiet("Ulang dari awal") {
+            if (modelWork != null) return@quiet
+            tidy = originalTidy
+            drawControls()
+            refreshPreview()
+        })
+        leaveTidy = { next ->
+            if (modelWork == null) {
+                if (tidy == saved) next()
+                else ask("Keluar dari Rapikan?", "Perubahan belum disimpan.",
+                    Choice("Keluar tanpa simpan", Choice.Kind.DANGER, next), Choice("Lanjut rapikan"))
+            }
+        }
+        open("tidy", theme.background, !look.dark, body)
+        refreshPreview()
+    }
+
+    private fun showPreviewResult(result: Result<Glb>, display: ModelView, issue: TextView) {
+        result.onSuccess { glb ->
+            issue.visibility = View.GONE
+            display.show { glb }
+        }.onFailure {
+            issue.text = "Bentuk belum bisa diperbarui. Coba kurangi potongannya."
+            issue.visibility = View.VISIBLE
+        }
     }
 
     private fun swatches(current: Int, choose: (Int) -> Unit) = look.row().apply {
@@ -1162,30 +1414,304 @@ class MainActivity : Activity() {
         }
         if (!item.deleting) choices += Choice("Hapus benda ini") { askDelete(item) }
         choices += Choice("Tutup")
-        val kind = "Kualitas ${qualityOf(item.preset).label.lowercase()}"
-        ask(item.name, "$kind · ${size(if (playable) item.modelBytes else item.total)}", *choices.toTypedArray())
+        ask(item.name, size(if (playable) store.model(item).length() else item.total), *choices.toTypedArray())
+    }
+
+    private fun showShare(item: Item, display: ModelView) {
+        if (modelWork != null) return
+        ask("Bagikan", "",
+            Choice("Link", Choice.Kind.MAIN) { showLink(item) },
+            Choice("Stiker WhatsApp") { stickers(item) },
+            Choice("Video putar") { video(item) },
+            Choice("Potret") { photograph(item, display) },
+            Choice("Cetak 3D") { showPrint(item) },
+            Choice("File model") { share(item) })
+    }
+
+    private fun addBusy(panel: LinearLayout) {
+        busyLabel = look.text("", 15).apply {
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }.also(panel::addView)
+        busyProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = View.GONE
+        }.also { panel.addView(it, LinearLayout.LayoutParams(MATCH_PARENT, dp(12))) }
+    }
+
+    private fun cancelModelWork() {
+        workToken++
+        modelWork?.cancel(true)
+        modelWork = null
+        busyLabel = null
+        busyProgress = null
+    }
+
+    private fun <T> modelTask(
+        label: String,
+        determinate: Boolean = false,
+        work: ((Float) -> Unit) -> T,
+        discard: (T) -> Unit = {},
+        done: (T) -> Unit
+    ) {
+        if (modelWork != null) return
+        val token = ++workToken
+        busyLabel?.apply {
+            text = label
+            visibility = View.VISIBLE
+        }
+        busyProgress?.apply {
+            isIndeterminate = !determinate
+            progress = 0
+            visibility = View.VISIBLE
+            // Keep the progress in sight when a tool was activated from the bottom of the panel.
+            post { requestRectangleOnScreen(android.graphics.Rect(0, -dp(32), width, height)) }
+        }
+        modelWork = io.submit {
+            var reported = -1
+            val result = runCatching {
+                work { fraction ->
+                    val percent = (fraction.coerceIn(0f, 1f) * 100f).toInt()
+                    if (percent != reported) {
+                        reported = percent
+                        main.post { if (token == workToken) busyProgress?.progress = percent }
+                    }
+                }
+            }
+            main.post {
+                if (token != workToken || isDestroyed || isFinishing) {
+                    result.onSuccess(discard)
+                    return@post
+                }
+                modelWork = null
+                busyLabel?.visibility = View.GONE
+                busyProgress?.visibility = View.GONE
+                result.onSuccess(done).onFailure(::showToolError)
+            }
+        }
+    }
+
+    private fun showToolError(error: Throwable) {
+        if (error is InterruptedException) return
+        val line = when {
+            error is WaitingForNetwork -> if (Settings.read(this).mobile) "Periksa sambungan internet, lalu coba lagi."
+                else "Sambungkan ke Wi-Fi atau izinkan data seluler di Pengaturan."
+            error is ModelTooLarge || error is ServerError && error.status == 413 -> "Model ini melebihi batas ukuran 10 MB."
+            error is ServerError && error.status == 404 -> "Benda ini sudah tidak tersedia untuk Link atau Ruangan. Kamu masih bisa membagikan file modelnya."
+            else -> "Coba lagi sebentar lagi."
+        }
+        tell("Belum berhasil", line)
+    }
+
+    private fun canSendLink(item: Item): Boolean {
+        if (modelWork != null) return false
+        if (item.remoteId.isNotEmpty()) return true
+        tell("Benda ini hanya ada di HP", "Kamu masih bisa membagikan file modelnya.")
+        return false
+    }
+
+    private fun linkServer(): Server {
+        val settings = Access.enter(applicationContext) ?: throw IOException()
+        if (permittedNetwork(applicationContext, settings.mobile) == null) throw WaitingForNetwork()
+        if (settings.vpn.isEmpty()) throw IOException()
+        return Server(applicationContext, settings)
+    }
+
+    private fun showLink(item: Item) {
+        if (!canSendLink(item)) return
+        val preferences = getPreferences(Context.MODE_PRIVATE)
+        fun upload() {
+            modelTask("Menyiapkan link", work = {
+                val file = store.model(item)
+                if (file.length() > MODEL_LIMIT) throw ModelTooLarge()
+                val address = linkServer().putLink(item.remoteId, room = false, file.readBytes())
+                store.change(item.id) { it.copy(hasLink = true) }
+                address
+            }, done = { address -> linkActions(item, address) })
+        }
+        if (preferences.getBoolean("linkIntro", false) || store.item(item.id)?.hasLink == true) upload()
+        else ask("Bagikan lewat link", "Siapa pun yang punya link bisa melihat benda ini sampai kamu mematikannya.",
+            Choice("Lanjut", Choice.Kind.MAIN) {
+                preferences.edit().putBoolean("linkIntro", true).apply()
+                upload()
+            }, Choice("Batal"))
+    }
+
+    private fun linkActions(item: Item, address: String) {
+        ask("Link", "",
+            Choice("Bagikan link", Choice.Kind.MAIN) {
+                startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, address)
+                }, "Bagikan link"))
+            },
+            Choice("Salin link") {
+                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(item.name, address))
+                if (Build.VERSION.SDK_INT < 33) tell("Link disalin", "Tempel link di tempat yang kamu inginkan.")
+            },
+            Choice("Matikan link", Choice.Kind.DANGER) {
+                modelTask("Mematikan link", work = {
+                    linkServer().endShare(item.remoteId)
+                    store.change(item.id) { it.copy(hasLink = false) }
+                }, done = { tell("Link sudah mati", "Benda ini tidak bisa dibuka dari link tadi.") })
+            })
+    }
+
+    private fun showRoom(item: Item) {
+        if (!canSendLink(item)) return
+        val google = "com.google.android.googlequicksearchbox"
+        fun missingGoogle() = tell("Aplikasi Google belum tersedia", "Pasang atau aktifkan aplikasi Google untuk membuka Ruangan.")
+        if (!appEnabled(google)) return missingGoogle()
+        val preferences = getPreferences(Context.MODE_PRIVATE)
+        fun upload() {
+            modelTask("Menyiapkan benda untuk ruangan", work = {
+                val server = linkServer()
+                val file = store.model(item)
+                if (file.length() > MODEL_LIMIT) throw ModelTooLarge()
+                val mesh = readMesh(file.readBytes())
+                val bounds = mesh.dimensions()
+                val measure = measureOf(item)
+                val scale = if (measure != null) measure.heightMm.toFloat() / 1000f / bounds[1]
+                    else 0.3f / bounds.max()
+                val address = server.putLink(item.remoteId, room = true, mesh.glb(scale))
+                Uri.Builder().scheme("https").authority("arvr.google.com").path("/scene-viewer/1.0")
+                    .appendQueryParameter("file", "$address/model.glb")
+                    .appendQueryParameter("mode", "ar_preferred")
+                    .appendQueryParameter("title", item.name)
+                    .apply { if (measure != null) appendQueryParameter("resizable", "false") }
+                    .build()
+            }, done = { uri ->
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, uri).setPackage(google))
+                } catch (_: ActivityNotFoundException) {
+                    missingGoogle()
+                }
+            })
+        }
+        if (preferences.getBoolean("roomIntro", false)) upload()
+        else ask("Lihat benda di ruangan", "Model dikirim ke alamat sementara selama satu jam supaya Google bisa menampilkannya.",
+            Choice("Lanjut", Choice.Kind.MAIN) {
+                preferences.edit().putBoolean("roomIntro", true).apply()
+                upload()
+            }, Choice("Batal"))
+    }
+
+    private fun appEnabled(name: String) =
+        runCatching { packageManager.getApplicationInfo(name, 0).enabled }.getOrDefault(false)
+
+    private fun stickers(item: Item) {
+        val whatsapp = listOf("com.whatsapp", "com.whatsapp.w4b").any(::appEnabled)
+        if (!whatsapp) return offerVideo(item)
+        modelTask("Membuat stiker", determinate = true,
+            work = { progress -> makeStickerPack(applicationContext, item.id, item.name, store.model(item), progress) },
+            done = {
+                val intent = stickerPackIntent(this, item.id)
+                if (intent == null) offerVideo(item)
+                else try {
+                    stickerFallback = { video(item) }
+                    startActivityForResult(intent, STICKER_REQUEST)
+                } catch (_: ActivityNotFoundException) {
+                    stickerFallback = null
+                    offerVideo(item)
+                }
+            })
+    }
+
+    @Deprecated("Activity result callback")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != STICKER_REQUEST) return
+        val fallback = stickerFallback
+        stickerFallback = null
+        if (data?.hasExtra("validation_error") == true && fallback != null) {
+            ask("Stiker belum ditambahkan", "Kamu bisa membagikan videonya.",
+                Choice("Video putar", Choice.Kind.MAIN, fallback), Choice("Tutup"))
+        }
+    }
+
+    private fun offerVideo(item: Item) =
+        ask("WhatsApp belum tersedia", "Kamu bisa membagikan videonya.",
+            Choice("Video putar", Choice.Kind.MAIN) { video(item) }, Choice("Tutup"))
+
+    private fun exportFile(item: Item, extension: String, write: (File) -> Unit): File {
+        val file = store.newExport(item.id, extension)
+        try {
+            write(file)
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
+            return file
+        } catch (error: Exception) {
+            file.delete()
+            throw error
+        }
+    }
+
+    private fun video(item: Item) {
+        val stage = stageOf(store.item(item.id) ?: item)
+        modelTask("Membuat video putar", determinate = true, work = { progress ->
+            exportFile(item, "mp4") { makeClip(store.model(item), stage, it, progress) }
+        }, discard = { it.delete() }, done = { send(it, fileName(item) + ".mp4", "video/mp4", "Bagikan video") })
+    }
+
+    private fun showPrint(item: Item) {
+        if (modelWork != null) return
+        val dialog = Dialog(this, R.style.SheetTheme)
+        printSheet = dialog
+        val content = column().apply {
+            background = look.shape(theme.background, 24)
+            setPadding(dp(20), dp(16), dp(20), dp(16))
+            isFocusableInTouchMode = true
+            addView(look.text("Cetak 3D", 22, theme.text, 800))
+            addView(look.text("Benda berongga akan tercetak padat.", 16))
+        }
+        val initial = measureOf(item)?.heightCmText ?: "10"
+        val height = field(content, "Tinggi cetakan (cm)", initial,
+            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL).apply {
+            keyListener = android.text.method.DigitsKeyListener.getInstance("0123456789,.")
+        }
+        content.addView(look.button("Bagikan STL") {
+            val mm = printHeightMm(height.text.toString())
+            if (mm == null) {
+                height.error = "Masukkan tinggi 1 sampai 50 cm."
+                return@button
+            }
+            dialog.dismiss()
+            modelTask("Menyiapkan file cetak", work = {
+                exportFile(item, "stl") { it.writeBytes(readMesh(store.model(item).readBytes()).stl(mm)) }
+            }, discard = { it.delete() }, done = { send(it, fileName(item) + ".stl", "model/stl", "Bagikan STL") })
+        })
+        content.addView(look.quiet("Batal") { dialog.dismiss() })
+        dialog.setContentView(ScrollView(this).apply { addView(content) })
+        dialog.window?.apply {
+            setGravity(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
+        }
+        content.requestFocus()
+        dialog.show()
+        dialog.window?.setLayout(minOf(resources.displayMetrics.widthPixels, dp(560)), WRAP_CONTENT)
     }
 
     private fun share(item: Item) {
         if (!validModel(item)) return tell("Model tidak ada di HP", "Kembali ke koleksi, lalu buka benda ini untuk mengunduhnya lagi.")
-        send(store.model(item.id), fileName(item) + ".glb", "model/gltf-binary", "Bagikan model")
+        send(store.model(item), fileName(item) + ".glb", "model/gltf-binary", "Bagikan model")
     }
 
     private fun photograph(item: Item, display: ModelView) = display.photo { picture ->
-        // On the drawing thread; hand over quickly so the stage keeps moving.
-        io.execute {
-            val file = File(cacheDir, "photos/potret.png")
-            val saved = try {
-                file.parentFile?.mkdirs()
-                FileOutputStream(file).use { picture.compress(Bitmap.CompressFormat.PNG, 100, it) }
-            } catch (_: java.io.IOException) {
-                false
+        main.post {
+            if (model !== display || modelWork != null || isDestroyed) {
+                picture.recycle()
+                return@post
             }
-            main.post {
-                if (page != "model" || isDestroyed) return@post
-                if (saved) send(file, fileName(item) + ".png", "image/png", "Bagikan potret")
-                else tell("Potret belum tersimpan", "Ruang penyimpanan HP mungkin habis. Kosongkan sedikit, lalu coba lagi.")
-            }
+            modelTask("Menyiapkan potret", work = {
+                try {
+                    exportFile(item, "png") { file ->
+                        FileOutputStream(file).use {
+                            if (!picture.compress(Bitmap.CompressFormat.PNG, 100, it)) throw IOException()
+                        }
+                    }
+                } finally {
+                    picture.recycle()
+                }
+            }, discard = { it.delete() }, done = { send(it, fileName(item) + ".png", "image/png", "Bagikan potret") })
         }
     }
 
@@ -1227,7 +1753,7 @@ class MainActivity : Activity() {
             thumbTintList = ColorStateList(states, intArrayOf(theme.main, theme.muted))
             trackTintList = ColorStateList(states, intArrayOf(theme.main, theme.muted))
             setOnCheckedChangeListener { _, on ->
-                if (Settings.saveMobile(context, on)) store.all().filter { it.deleting || it.state !in listOf("ready", "failed") }.forEach {
+                if (Settings.saveMobile(context, on)) store.all().filter(Item::needsSync).forEach {
                     SyncWorker.schedule(context, it.id, replace = true)
                 } else tell("Pengaturan belum tersimpan", "Ruang penyimpanan HP mungkin habis. Kosongkan sedikit, lalu coba lagi.")
             }
@@ -1239,7 +1765,7 @@ class MainActivity : Activity() {
         content.addView(look.text(if (remaining > 0) "Masih ada ${size(remaining)} yang belum terkirim. Satu rekaman bisa ratusan MB."
             else "Satu rekaman bisa ratusan MB.", 15, theme.muted))
 
-        val used = items.sumOf { item -> store.files(item.id).sumOf(File::length) + store.model(item.id).length() }
+        val used = items.sumOf { item -> store.files(item.id).sumOf(File::length) + store.storageBytes(item.id) }
         content.addView(look.text("Penyimpanan", 17, theme.text, 600).apply { setPadding(0, dp(28), 0, dp(2)) })
         content.addView(look.text("Rekaman dan model memakai ${size(used)} di HP ini. Untuk melegakan, buka bendanya lalu pilih Lainnya.",
             15, theme.muted))
@@ -1321,7 +1847,8 @@ class MainActivity : Activity() {
     }
 
     private fun stageOf(item: Item) = stages[item.look.coerceIn(stages.indices)]
-    private fun validModel(item: Item) = item.modelBytes > 0 && store.model(item.id).length() == item.modelBytes
+    private fun validModel(item: Item) = item.modelBytes > 0 && if (item.tidy != null) store.model(item).length() > 0
+        else store.original(item).length() == item.modelBytes
     private fun size(bytes: Long) = Formatter.formatFileSize(this, bytes)
     private fun column() = look.column()
     private fun dp(value: Int) = look.dp(value)
@@ -1329,13 +1856,7 @@ class MainActivity : Activity() {
     private companion object {
         const val CAMERA_PERMISSION = 10
         const val NOTIFICATION_PERMISSION = 11
-        val QUALITIES = listOf(
-            Quality(104, "fast", "Kilat", "Paling cepat jadi. Bentuk dan gambarnya lebih sederhana."),
-            Quality(100, "preview", "Sedang", "Seimbang antara cepat dan rapi."),
-            Quality(101, "detail", "Bagus", "Paling halus, tapi paling lama dibuat."))
-
-        fun qualityOf(preset: String?) = QUALITIES.find { it.preset == preset } ?: QUALITIES[1]
-        fun chosenQuality(input: RadioGroup) = QUALITIES.first { it.id == input.checkedRadioButtonId }
+        const val STICKER_REQUEST = 12
         const val VIDEO_MODE = 102
         const val PHOTO_MODE = 103
         const val STEPS = 7

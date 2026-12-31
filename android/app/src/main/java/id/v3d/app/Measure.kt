@@ -8,6 +8,8 @@ import org.json.JSONObject
 
 /** Real size of an object that was filmed on a printed mat. */
 class Measure private constructor(private val sides: List<Double>, private val millilitres: Double?) {
+    val heightMm get() = sides[2]
+    val heightCmText get() = centimetres(heightMm)
     val size get() = sides.joinToString(" × ", postfix = " cm", transform = ::centimetres)
 
     /** Silhouettes give an estimate, so no more than two digits that mean something. */
@@ -19,6 +21,10 @@ class Measure private constructor(private val sides: List<Double>, private val m
 
     val details get() = listOf("Panjang", "Lebar", "Tinggi").zip(sides) { name, side -> "$name ${centimetres(side)} cm" }
         .plus(listOfNotNull(volume?.let { "Volume sekitar $it" })).joinToString("\n")
+
+    internal fun tidied(sizeMm: List<Float>, cut: Boolean): Measure =
+        Measure(listOf(sizeMm[0].toDouble(), sizeMm[2].toDouble(), sizeMm[1].toDouble()),
+            millilitres.takeUnless { cut })
 
     companion object {
         /** Null without a mat: features alone do not tell how large an object is. */

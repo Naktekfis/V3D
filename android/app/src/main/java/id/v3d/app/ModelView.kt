@@ -22,7 +22,7 @@ import android.view.accessibility.AccessibilityNodeInfo
  */
 internal class ModelView(
     context: Context, private var stage: Stage, private val hopping: Boolean,
-    @Volatile private var load: () -> Glb, private val opening: Boolean = false, private val issue: () -> Unit
+    @Volatile private var load: () -> Glb, private val opening: Boolean = false, private val editing: Boolean = false, private val issue: () -> Unit
 ) : TextureView(context), TextureView.SurfaceTextureListener {
     val animated = ValueAnimator.areAnimatorsEnabled()
     var onZoom: (Boolean) -> Unit = {}
@@ -30,7 +30,8 @@ internal class ModelView(
     var onTap: (() -> Unit)? = null
     var touched = 0L
         private set
-    private val motion = if (opening) Motion(animated, false, 0.4f, 40f) else Motion(animated, hopping)
+    private val motion = if (opening) Motion(animated, false, 0.4f, 40f) else Motion(animated, hopping).apply { if (editing && spinning) toggleSpin() }
+    @Volatile private var light = 1f
     private var frames: Frames? = null
     private var resumed = false
     private var failures = 0
@@ -41,7 +42,8 @@ internal class ModelView(
         isOpaque = !opening // its wall is the page behind, so both change colour in the same frame
         if (hopping || opening) importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         else {
-            contentDescription = "Model 3D. Geser untuk memutar, cubit untuk memperbesar, ketuk supaya lompat."
+            contentDescription = if (editing) "Model 3D. Geser untuk memutar, cubit untuk memperbesar."
+                else "Model 3D. Geser untuk memutar, cubit untuk memperbesar, ketuk supaya lompat."
             importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
             isFocusable = true
         }
@@ -69,6 +71,11 @@ internal class ModelView(
         frames?.show(load)
     }
 
+    fun brighten(value: Float) {
+        light = value
+        change { }
+    }
+
     fun fill(part: Float) = change { fill(part) }
     fun toggleSpin() = change { toggleSpin() }
 
@@ -84,7 +91,7 @@ internal class ModelView(
 
     override fun performClick(): Boolean {
         super.performClick()
-        onTap?.invoke() ?: hop()
+        onTap?.invoke() ?: if (!editing) hop() else Unit
         return true
     }
 
@@ -136,7 +143,7 @@ internal class ModelView(
 
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
         super.onInitializeAccessibilityNodeInfo(info)
-        info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, "Lompat"))
+        if (!editing) info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, "Lompat"))
         actions.forEach { (id, text) -> info.addAction(AccessibilityNodeInfo.AccessibilityAction(id, text)) }
     }
 
@@ -228,9 +235,10 @@ internal class ModelView(
         fun photo(done: (Bitmap) -> Unit) = post { picture = done }
 
         fun show(load: () -> Glb) = post {
+            if (this@ModelView.load !== load) return@post
             renderer?.load(load())
             previous = 0 // reading the file took a while; the arrival starts now
-            motion.arrive()
+            if (!editing) motion.arrive()
         }
 
         private fun schedule() {
@@ -251,6 +259,7 @@ internal class ModelView(
         private fun draw() {
             val pause = advance()
             checkNotNull(renderer).run {
+                this.light = this@ModelView.light
                 val ring = motion.ring.takeIf { hopping || opening && it > 0 }
                 draw(width, height, stage, motion, if (hopping || opening) 0.74f else if (width > height) 0.84f else 1f, ring, steady = opening)
                 picture?.let {

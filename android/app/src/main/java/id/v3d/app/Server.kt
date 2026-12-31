@@ -57,6 +57,7 @@ internal data class Settings(
 
 internal class WaitingForNetwork : IOException()
 internal class PinRejected : CertificateException()
+internal class ModelTooLarge : IOException()
 internal class InvalidResponse : IOException("Incomplete response")
 internal class ServerError(val status: Int, val body: JSONObject) : IOException(body.optString("message")) {
     fun display(): String = when (status) {
@@ -110,14 +111,30 @@ internal class Server(private val context: Context, private val settings: Settin
         }
     }
 
-    fun model(id: String, limit: Long, consume: (Long, java.io.InputStream) -> Unit) =
+    fun model(id: String, limit: Long, revision: Int?, consume: (Long, java.io.InputStream) -> Unit) =
         call("/jobs/$id/model.glb") { connection ->
+            if (revision != null && connection.getHeaderField("X-Model-Revision")?.toIntOrNull() != revision) {
+                throw InvalidResponse()
+            }
             val length = connection.getHeaderFieldLong("Content-Length", -1)
             if (length !in 20..limit || connection.getHeaderField("Content-Encoding")
                     ?.let { !it.equals("identity", true) } == true
             ) throw InvalidResponse()
             connection.inputStream.use { consume(length, it) }
         }
+
+    fun putLink(id: String, room: Boolean, bytes: ByteArray): String {
+        if (bytes.size > MODEL_LIMIT) throw ModelTooLarge()
+        val route = if (room) "room" else "share"
+        return call("/jobs/$id/$route", "PUT", bytes, "model/gltf-binary",
+            mapOf("X-Content-SHA256" to sha256(bytes))) {
+            publicAddress(settings.vpn, JSONObject(readText(it.inputStream)).getString("path")) ?: throw InvalidResponse()
+        }
+    }
+
+    fun endShare(id: String) {
+        json("/jobs/$id/share", "DELETE")
+    }
 
     private fun <T> call(
         path: String,
@@ -204,3 +221,13 @@ internal class PinnedCertificate(private val pin: ByteArray) : X509TrustManager 
 
 internal fun sha256(bytes: ByteArray) = MessageDigest.getInstance("SHA-256")
     .digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
+
+internal fun publicAddress(vpn: String, path: String): String? {
+    if (!Regex("/s/[A-Za-z0-9_-]{16,128}").matches(path)) return null
+    val uri = runCatching { URI(vpn) }.getOrNull() ?: return null
+    if (!uri.scheme.equals("https", true) || uri.rawUserInfo != null ||
+        uri.rawPath !in listOf("", "/") || uri.rawQuery != null || uri.rawFragment != null
+    ) return null
+    val host = uri.host ?: return null
+    return URI("https", null, host, -1, path, null, null).toASCIIString()
+}

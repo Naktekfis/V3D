@@ -111,6 +111,8 @@ internal class StageRenderer {
     private val matrix = FloatArray(16)
     private val ids = IntArray(1)
 
+    var light = 1f
+
     /** Replaces the object. */
     fun load(model: Glb) {
         glDeleteBuffers(buffers.size, buffers.toIntArray(), 0)
@@ -180,6 +182,7 @@ internal class StageRenderer {
         Matrix.translateM(camera, 0, -model.center[0], -model.floor, -model.center[2])
         glEnable(GL_DEPTH_TEST)
         glUseProgram(objectProgram)
+        glUniform1f(glGetUniformLocation(objectProgram, "light"), light)
         glActiveTexture(GL_TEXTURE0)
         for ((vao, texture, part) in parts) {
             Matrix.multiplyMM(matrix, 0, camera, 0, part.transform, 0)
@@ -320,9 +323,10 @@ precision mediump float;
 in highp vec2 texcoord;
 uniform sampler2D atlas;
 uniform vec3 tint;
+uniform float light;
 out vec4 color;
 void main() {
-    color = vec4(texture(atlas, texcoord).rgb * tint, 1.0);
+    color = vec4(texture(atlas, texcoord).rgb * tint * light, 1.0);
 }"""
         const val PLATE_VERTEX = """#version 300 es
 uniform mat4 mvp;

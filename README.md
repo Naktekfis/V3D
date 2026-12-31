@@ -8,11 +8,14 @@ Film an object with an Android phone and get a clean low-poly 3D model back. The
 
 1. Install `v3d.apk` from the [releases](../../releases). Android 8.0 or later. There is no account and nothing to set up.
 2. Put the object on a table with some room around it and good light.
-3. Walk around it slowly, two loops, keeping the whole object in view. The app shows how far you are.
-4. Choose a mode: Kilat (fastest, simpler shape), Sedang (balanced) or Bagus (finest, slowest).
-5. Leave the rest to the app. Uploads wait for WiFi unless mobile data is allowed in the settings.
+3. Walk around it slowly, one full loop, keeping the whole object in view. The ring fills in for every side that was filmed well, and the app says so when you go too fast or the picture is dark or blurred.
+4. Leave the rest to the app. Uploads wait for WiFi unless mobile data is allowed in the settings. A quick model arrives first; a finer one replaces it by itself later.
+5. Open the object to use it:
+   - **Rapikan** cuts off leftovers, sets the object upright and adjusts the brightness. The original is kept.
+   - **Ruangan** shows it in your room through Google Scene Viewer, on phones with ARCore. The model is on a temporary address for one hour.
+   - **Bagikan** makes a link that opens in any browser until you turn it off, a WhatsApp sticker, a turning video, a portrait, an STL file for 3D printing, or the GLB itself.
 
-A printed mat from [`mat/`](mat) is optional. With one of them under the object the app also shows its real size and volume; without a mat you only get the shape. With the mat you can also hold the phone still and turn the mat with the object on it. Print it at 100% and lay it completely flat. `v3d-alas-a4-potong-dua.pdf` holds two A4 mats on one A3 sheet, to be cut in half. The volume is that of the outer shape, so a cup counts as if it were full. One height is enough: hold the phone low, about 15 to 25 degrees above the table, so the top of the object shows only as a thin strip.
+A printed mat from [`mat/`](mat) is optional. With one of them under the object the app also shows its real size and volume; without a mat you only get the shape. With the mat you can also hold the phone still and turn the mat with the object on it; the ring then counts good filming time, so check yourself that the mat made a full turn. Print it at 100% and lay it completely flat. `v3d-alas-a4-potong-dua.pdf` holds two A4 mats on one A3 sheet, to be cut in half. The volume is that of the outer shape, so a cup counts as if it were full. One height is enough: hold the phone low, about 15 to 25 degrees above the table, so the top of the object shows only as a thin strip.
 
 What it does not do well: transparent, mirror-like or very thin objects; hollows (a cup comes out solid); the side the object stands on.
 
@@ -26,7 +29,7 @@ What it does not do well: transparent, mirror-like or very thin objects; hollows
 | `jetson/` | Containers for a Jetson Nano and the switch between projects |
 | `mat/` | Printable tracking mats and their generator |
 
-The pipeline picks sharp frames, finds the camera positions (COLMAP, or the tags on the mat), cuts the object out of every frame (IS-Net), carves a solid shape from the outlines, then simplifies it and bakes the texture. The modes in the app are the presets `fast` (Kilat), `preview` (Sedang) and `detail` (Bagus).
+The pipeline picks sharp frames, finds the camera positions (COLMAP, or the tags on the mat), cuts the object out of every frame (IS-Net), carves a solid shape from the outlines, then simplifies it and bakes the texture. The app gets the preset `fast` first and `detail` afterwards. `preview` lies in between and is still used by older versions of the app.
 
 Processing time on a Jetson Nano 4 GB, after the upload:
 
@@ -35,7 +38,7 @@ Processing time on a Jetson Nano 4 GB, after the upload:
 | `fast` | 1 min 53 s | 5 min 20 s |
 | `preview` | 3 min 14 s | 8 and 11 min |
 
-Recordings are processed one at a time, in the order they arrive.
+Recordings are processed one at a time, in the order they arrive. The finer model of an earlier recording steps aside for a new one.
 
 Phones register themselves on first start. Guests have daily limits, set at the top of `server/server.py`. `server/invite.py list` and `revoke` manage them.
 
@@ -50,6 +53,8 @@ You need Docker, Python 3 and OpenSSL. The commands start in the root of the rep
    ```
 
    Add `--vpn-url https://PUBLIC-ADDRESS:8443` if the server is also reachable from outside, for example through Tailscale Funnel in raw TCP mode. The app checks the certificate fingerprint, so TLS must end at this server.
+
+   Links and the room view need a second, ordinary HTTPS address: the same public host on port 443, with a normal certificate, forwarded to the port given to `server.py --share-port`. That port only answers for active links. With Tailscale: `tailscale funnel --bg --https=443 http://SERVER:8080`. Never forward port 443 to the main port 8443.
 
 2. Start the server:
 

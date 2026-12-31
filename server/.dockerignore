@@ -1,3 +1,4 @@
 # Keep credentials and the video store out of the build context.
 *
 !server.py
+!viewer.html

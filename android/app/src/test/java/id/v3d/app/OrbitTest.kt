@@ -43,6 +43,7 @@ class OrbitTest {
         val orbit = Orbit()
         orbit.run(46.0, 8.0)
         assertEquals(368f, orbit.degrees, 0.5f)
+        assertEquals(36, java.lang.Long.bitCount(orbit.segments))
         assertFalse(orbit.fast)
         assertTrue(orbit.leftward)
     }
@@ -118,54 +119,110 @@ class OrbitTest {
     }
 
     @Test
-    fun threeLapsEachWithTheirOwnGoal() {
+    fun oneLapAtTwentyDegreesIsEnough() {
         val orbit = Orbit()
         assertEquals("Merekam", orbit.title())
         orbit.run(10.1, -18.0, down = 20.0)
-        assertEquals("Putaran 1 dari 2", orbit.title())
-        assertEquals(0.5f, orbit.lapPart, 0.01f)
+        assertEquals("Kelilingi benda", orbit.title())
+        assertEquals(0.5f, orbit.lapPart, 0.04f)
         assertFalse(orbit.leftward)
         assertEquals("Pelan, terus ke kanan", orbit.hint(10))
-        assertEquals("Baru 50% dari satu putaran", orbit.shortfall()!!.first)
+        assertTrue(orbit.shortfall()!!.first.endsWith("sisi terekam"))
 
         orbit.run(12.0, -18.0, down = 20.0)
-        assertEquals("Putaran 2 dari 2", orbit.title())
-        // Twenty degrees was fine in the first lap; the second is there for the top.
-        assertEquals("Angkat HP, lihat bagian atasnya", orbit.hint(22))
-        assertEquals("Bagian atasnya belum lengkap", orbit.shortfall()!!.first)
-
-        orbit.run(17.0, -18.0, down = 45.0)
-        assertEquals(2, orbit.lap)
+        assertEquals("Putaran lengkap", orbit.title())
+        assertEquals("Sudah cukup, lanjut kalau mau", orbit.hint(22))
+        assertEquals(Height.GOOD, orbit.height)
         assertNull(orbit.shortfall())
 
-        orbit.run(4.0, -18.0)
-        assertEquals("Putaran 3, boleh berhenti", orbit.title())
-        assertEquals("Sudah cukup, lanjut kalau mau", orbit.hint(43))
-        orbit.run(25.0, -18.0)
-        assertEquals(3, orbit.lap)
+        orbit.run(20.0, -18.0, down = 20.0)
+        assertEquals(2, orbit.lap)
         assertEquals(1f, orbit.lapPart, 0f)
-        assertEquals("Lengkap, tekan untuk berhenti", orbit.hint(68))
+        assertNull(orbit.shortfall())
     }
 
     @Test
-    fun aPhoneThatStaysPutMeansTheMatIsTurning() {
+    fun passingABadSideDoesNotFillItAndASecondPassRepairsIt() {
+        val orbit = Orbit()
+        fun turn(seconds: Int, quality: PictureQuality) {
+            repeat(seconds * 3) {
+                orbit.run(0.35, 12.0, down = 20.0)
+                orbit.picture(Coverage.Sample(quality), millis)
+            }
+        }
+        turn(10, PictureQuality.GOOD)
+        turn(5, PictureQuality.BLURRED)
+        assertEquals("Ada sisi yang buram, lewati sekali lagi", orbit.hint(15))
+        turn(16, PictureQuality.GOOD)
+        assertTrue(orbit.degrees >= 360)
+        assertTrue(orbit.lapPart < 1)
+        assertEquals("Ada sisi yang buram, lewati sekali lagi", orbit.hint(31))
+        assertTrue(orbit.shortfall() != null)
+
+        turn(30, PictureQuality.GOOD)
+        assertEquals(1f, orbit.lapPart, 0f)
+        assertNull(orbit.shortfall())
+    }
+
+    @Test
+    fun fastHeadingChangesLeaveGapsEvenBeforeTheSpeedWarning() {
+        val orbit = Orbit()
+        orbit.run(0.7, 65.0)
+        assertFalse(orbit.fast)
+        assertEquals(0L, orbit.segments)
+        orbit.run(2.0, 12.0)
+        assertTrue(orbit.segments != 0L)
+    }
+
+    @Test
+    fun missingPicturesResumeHeadingOnlyAfterTheBadSampleExpires() {
+        val orbit = Orbit()
+        orbit.run(1.0, 12.0)
+        orbit.picture(Coverage.Sample(PictureQuality.DARK), millis)
+        val previouslyCovered = orbit.segments
+        assertEquals("Cahayanya kurang, cari tempat lebih terang", orbit.hint(1))
+        orbit.run(0.5, 12.0)
+        assertEquals(previouslyCovered, orbit.segments)
+        orbit.run(3.0, 12.0)
+        assertTrue(orbit.segments != previouslyCovered)
+    }
+
+    @Test
+    fun aPhoneThatStaysPutUsesTheTimeFallback() {
         val orbit = Orbit()
         orbit.run(8.0, 1.0)
         assertEquals("Kelilingi benda atau putar alasnya", orbit.hint(8))
         orbit.run(7.0, -1.0)
         assertTrue(orbit.still)
         assertEquals("Alas diputar", orbit.title())
-        assertEquals("Putar alasnya pelan, HP tetap diam", orbit.hint(15))
-        assertEquals("Baru sebentar", orbit.shortfall()!!.first)
+        assertEquals("Putar alas pelan. Dua atau tiga putaran membantu", orbit.hint(15))
+        assertTrue(orbit.shortfall() != null)
         orbit.run(30.0)
-        assertEquals("Angkat HP, lalu putar alas sekali lagi", orbit.hint(45))
+        assertEquals("Boleh berhenti kalau alas sudah satu putaran", orbit.hint(45))
         assertNull(orbit.shortfall())
-        orbit.run(45.0, down = 55.0)
-        assertEquals("Cukup kalau alas sudah dua putaran", orbit.hint(90))
-        // Walking after all brings the ring back.
         orbit.run(10.0, 8.0)
         assertFalse(orbit.still)
-        assertEquals("Putaran 1 dari 2", orbit.title())
+        assertEquals("Kelilingi benda", orbit.title())
+    }
+
+    @Test
+    fun matTimerPausesOnStaticOrBadPictures() {
+        val orbit = Orbit()
+        orbit.run(14.0)
+        val part = orbit.matPart
+        repeat(30) {
+            orbit.picture(Coverage.Sample(PictureQuality.GOOD, matMotion = false), millis)
+            orbit.run(0.3)
+        }
+        assertEquals(part, orbit.matPart, 0.001f)
+        repeat(30) {
+            orbit.picture(Coverage.Sample(PictureQuality.BLURRED), millis)
+            orbit.run(0.3)
+        }
+        assertEquals(part, orbit.matPart, 0.001f)
+        orbit.picture(Coverage.Sample(PictureQuality.GOOD, matMotion = true), millis)
+        orbit.run(0.3)
+        assertTrue(orbit.matPart > part)
     }
 
     @Test

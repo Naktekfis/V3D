@@ -2,6 +2,7 @@ package id.v3d.app
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -10,9 +11,13 @@ import android.hardware.SensorManager
 import android.hardware.camera2.CaptureRequest
 import android.media.MediaMetadataRetriever
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Range
+import android.view.PixelCopy
+import android.view.Surface
+import android.view.TextureView
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.CaptureRequestOptions
@@ -54,7 +59,9 @@ internal data class CaptureUi(
     val busy: Boolean = false,
     val lap: Int = 0,
     val part: Float? = null,
-    val leftward: Boolean = false
+    val leftward: Boolean = false,
+    val segments: Long? = null,
+    val headingPart: Float = 0f
 )
 
 @ExperimentalCamera2Interop
@@ -91,6 +98,11 @@ internal class CaptureSession(
     private val nextPhoto = Runnable { shootPhoto() }
     private val sensors = context.getSystemService(SensorManager::class.java)
     private var orbit = Orbit()
+    private var recordingSeconds = 0L
+    private var coverage: Coverage? = null
+    private var sampleThread: HandlerThread? = null
+    private var samplePending = false
+    private val nextSample = Runnable { samplePreview() }
     private val turning = object : SensorEventListener {
         private val matrix = FloatArray(9)
         override fun onSensorChanged(event: SensorEvent) {
@@ -202,6 +214,7 @@ internal class CaptureSession(
         sensors.unregisterListener(turning)
         registry.currentState = Lifecycle.State.DESTROYED
         handler.removeCallbacks(nextPhoto)
+        if (!samplePending) sampleThread?.quitSafely()
     }
 
     fun rotate() {
@@ -254,6 +267,8 @@ internal class CaptureSession(
         recording?.let {
             if (!finishing) {
                 finishing = true
+                stopSamples()
+                sensors.unregisterListener(turning)
                 update(CaptureUi("Menyimpan video…", busy = true))
                 it.stop()
             }
@@ -290,23 +305,18 @@ internal class CaptureSession(
         val options = FileOutputOptions.Builder(output)
             .setFileSizeLimit(minOf(JOB_LIMIT - 1024 * 1024, space)).build()
         orbit = Orbit()
-        // The game vector ignores the magnetometer, which metal furniture disturbs indoors.
-        // shortcut: without a gyroscope only the noisier geomagnetic vector exists, and indoor metal
-        // bends its heading; position tracking would be needed if the ring proves unreliable there.
-        (sensors.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
-            ?: sensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-            ?: sensors.getDefaultSensor(Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR))
-            ?.let { sensors.registerListener(turning, it, SensorManager.SENSOR_DELAY_UI) }
+        recordingSeconds = 0L
         recording = checkNotNull(movie).output.prepareRecording(context, options)
             .start(main) { event ->
                 when (event) {
                     is VideoRecordEvent.Finalize -> finalizeVideo(session, output, event)
                     is VideoRecordEvent.Start, is VideoRecordEvent.Status -> {
                         if (!finishing && !closed) {
-                            val seconds = event.recordingStats.recordedDurationNanos / 1_000_000_000
-                            val time = String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60)
-                            update(CaptureUi(orbit.hint(seconds), orbit.title(), time, canFinish = true, busy = true,
-                                lap = orbit.lap, part = orbit.lapPart.takeUnless { orbit.still }, leftward = orbit.leftward))
+                            recordingSeconds = event.recordingStats.recordedDurationNanos / 1_000_000_000
+                            if (event is VideoRecordEvent.Start) {
+                                startGuide()
+                            }
+                            renderRecording()
                             if (context.filesDir.usableSpace < FREE_RESERVE) {
                                 note = "Video dihentikan karena ruang penyimpanan hampir habis."
                                 stop()
@@ -318,7 +328,86 @@ internal class CaptureSession(
         update(CaptureUi("Mulai merekam…", "Merekam", canFinish = true, busy = true))
     }
 
+    private fun startGuide() {
+        // The game vector ignores the magnetometer, which metal furniture disturbs indoors.
+        (sensors.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+            ?: sensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+            ?: sensors.getDefaultSensor(Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR))
+            ?.let { sensors.registerListener(turning, it, SensorManager.SENSOR_DELAY_UI) }
+        coverage = Coverage()
+        handler.post(nextSample)
+    }
+
+    private fun renderRecording() {
+        val seconds = recordingSeconds
+        val time = String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60)
+        orbit.tick(SystemClock.elapsedRealtime())
+        val walking = orbit.started && !orbit.still
+        val part = if (orbit.still) orbit.matPart else orbit.lapPart.takeIf { walking }
+        update(CaptureUi(orbit.hint(seconds), orbit.title(), time, canFinish = true, busy = true,
+            lap = orbit.lap, part = part, leftward = orbit.leftward && walking,
+            segments = orbit.segments.takeIf { walking }, headingPart = orbit.headingPart))
+    }
+
+    private fun stopSamples() {
+        coverage = null
+        handler.removeCallbacks(nextSample)
+    }
+
+    private fun samplePreview() {
+        val current = coverage ?: return
+        handler.postDelayed(nextSample, 333)
+        if (samplePending || previewView.previewStreamState.value != PreviewView.StreamState.STREAMING) return
+        // COMPATIBLE preview uses a TextureView. Copy its existing camera buffer at the final sample size.
+        val texture = (previewView.getChildAt(0) as? TextureView)?.surfaceTexture ?: return
+        val thread = sampleThread ?: HandlerThread("V3D preview sample", android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            .also {
+                it.start()
+                sampleThread = it
+            }
+        val worker = Handler(thread.looper)
+        samplePending = true
+        worker.post {
+            val millis = SystemClock.elapsedRealtime()
+            val bitmap = Bitmap.createBitmap(SAMPLE_SIDE, SAMPLE_SIDE, Bitmap.Config.ARGB_8888)
+            var surface: Surface? = null
+            fun finish(sample: Coverage.Sample?) {
+                surface?.release()
+                bitmap.recycle()
+                handler.post {
+                    samplePending = false
+                    if (closed) sampleThread?.quitSafely()
+                    if (coverage === current && sample != null &&
+                        SystemClock.elapsedRealtime() - millis <= SAMPLE_FRESH_MILLIS) {
+                        orbit.picture(sample, millis)
+                        renderRecording()
+                    }
+                }
+            }
+            try {
+                val source = Surface(texture)
+                surface = source
+                PixelCopy.request(source, bitmap, { result ->
+                    val sample = if (result == PixelCopy.SUCCESS) {
+                        val pixels = IntArray(SAMPLE_SIDE * SAMPLE_SIDE)
+                        bitmap.getPixels(pixels, 0, SAMPLE_SIDE, 0, 0, SAMPLE_SIDE, SAMPLE_SIDE)
+                        val luma = ByteArray(pixels.size) { i ->
+                            val rgb = pixels[i]
+                            ((77 * (rgb shr 16 and 255) + 150 * (rgb shr 8 and 255) +
+                                29 * (rgb and 255) + 128) shr 8).toByte()
+                        }
+                        current.add(luma, millis)
+                    } else null
+                    finish(sample)
+                }, worker)
+            } catch (_: RuntimeException) {
+                finish(null)
+            }
+        }
+    }
+
     private fun finalizeVideo(session: Draft, partial: File, event: VideoRecordEvent.Finalize) {
+        stopSamples()
         recording = null
         finishing = false
         sensors.unregisterListener(turning)

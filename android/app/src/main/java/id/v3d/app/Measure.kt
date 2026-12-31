@@ -23,7 +23,7 @@ class Measure private constructor(private val sides: List<Double>, private val m
         .plus(listOfNotNull(volume?.let { "Volume sekitar $it" })).joinToString("\n")
 
     internal fun tidied(sizeMm: List<Float>, cut: Boolean): Measure =
-        Measure(listOf(sizeMm[0].toDouble(), sizeMm[2].toDouble(), sizeMm[1].toDouble()),
+        Measure(sizeMm.map(Float::toDouble),
             millilitres.takeUnless { cut })
 
     companion object {

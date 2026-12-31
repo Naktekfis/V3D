@@ -1298,7 +1298,7 @@ class MainActivity : Activity() {
                         val bytes = clean.glb(jpeg = litJpeg(clean.jpeg, details.light))
                         if (bytes.size > MODEL_LIMIT) throw ModelTooLarge()
                         FileOutputStream(partial).use { output -> output.write(bytes); output.fd.sync() }
-                        if (scale != null && scale.isFinite() && scale > 0f) clean.dimensions().map { it * scale } else emptyList()
+                        if (scale != null && scale.isFinite() && scale > 0f) caliper(clean.positions).map { it * scale } else emptyList()
                     } else emptyList()
                     if (Thread.currentThread().isInterrupted) throw InterruptedException()
                     store.saveTidy(item, details, mm, partial) ?: throw IOException()

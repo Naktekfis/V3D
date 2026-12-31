@@ -43,4 +43,19 @@ class MeasureTest {
         assertEquals("30 × 8,6 × 11 cm", measure.size)
         assertEquals("Panjang 30 cm\nLebar 8,6 cm\nTinggi 11 cm", measure.details)
     }
+
+    @Test
+    fun aTurnedBoxKeepsItsLengthAndWidth() {
+        for (degrees in listOf(0.0, 30.0, 45.0, 100.0)) {
+            val cos = Math.cos(Math.toRadians(degrees)).toFloat()
+            val sin = Math.sin(Math.toRadians(degrees)).toFloat()
+            val corners = listOf(-2f, 2f).flatMap { x -> listOf(-1f, 1f).flatMap { z -> listOf(0f, 3f).flatMap { y ->
+                listOf(x * cos - z * sin, y, x * sin + z * cos)
+            } } }
+            val (length, width, height) = caliper(corners.toFloatArray())
+            assertEquals(4f, length, 0.05f)
+            assertEquals(2f, width, 0.05f)
+            assertEquals(3f, height, 0f)
+        }
+    }
 }

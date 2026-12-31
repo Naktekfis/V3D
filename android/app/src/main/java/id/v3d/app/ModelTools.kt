@@ -9,6 +9,8 @@ import android.graphics.Paint
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import kotlin.math.cos
+import kotlin.math.sin
 
 internal val originalTidy = Tidy(List(3) { 0f }, List(3) { 1f }, 0f, 0f, 1f)
 
@@ -48,6 +50,28 @@ internal fun Mesh.dimensions(): List<Float> {
         high[axis] = maxOf(high[axis], value)
     }
     return List(3) { high[it] - low[it] }
+}
+
+/** Length, width and height, measured the way size_mm in pipeline.py does: a turned object is not wider. */
+internal fun caliper(positions: FloatArray): List<Float> {
+    val across = FloatArray(360) { step ->
+        val angle = Math.toRadians(step / 2.0)
+        val x = cos(angle).toFloat()
+        val z = sin(angle).toFloat()
+        var low = Float.POSITIVE_INFINITY
+        var high = Float.NEGATIVE_INFINITY
+        for (i in positions.indices step 3) {
+            val value = positions[i] * x + positions[i + 2] * z
+            low = minOf(low, value)
+            high = maxOf(high, value)
+        }
+        high - low
+    }
+    fun along(step: Int) = across[(step + 180) % 360]
+    val narrow = across.min() * 1.02f
+    val best = across.indices.filter { across[it] <= narrow }.maxBy(::along)
+    val heights = positions.indices.filter { it % 3 == 1 }.map { positions[it] }
+    return listOf(along(best), across[best], heights.max() - heights.min())
 }
 
 internal fun litJpeg(jpeg: ByteArray, light: Float): ByteArray {

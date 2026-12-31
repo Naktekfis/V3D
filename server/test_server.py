@@ -1,5 +1,6 @@
 """Run with python3 server/test_server.py [--large]. Requires loopback TCP."""
 
+import base64
 import concurrent.futures
 from contextlib import contextmanager
 import errno
@@ -9,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import sqlite3
@@ -25,9 +27,9 @@ from types import SimpleNamespace
 
 from server import CHUNK, DAY, GUEST_DAILY, INVITE_SECONDS, MIB, PUMP
 from server import REDEEM_BURST, REDEEM_INTERVAL, SPARE_CLIENTS, Handler, Server, Store
-from server import ROOM_SECONDS, SHARE_CLIENTS, SHARE_TIMEOUT, ShareHandler, SharePage
+from server import ROOM_SECONDS, SHARE_CLIENTS, SHARE_TIMEOUT, ShareHandler, SharePage, ShareServer
 from setup import provision
-from worker import Client, JobLease, LeaseLost, PinError, elapsed, failure, open_output, pipeline, run_job
+from worker import Client, JobLease, LeaseLost, PinError, elapsed, failure, give_back, open_output, pipeline, run_job
 
 HERE = Path(__file__).resolve().parent
 PYTHON = sys.executable
@@ -943,6 +945,271 @@ class TestAccess(unittest.TestCase):
         share = SimpleNamespace(store=self.store, page=SharePage(), extend=lambda _: None)
         for link in links:
             self.assertEqual(memory_request(ShareHandler, share, "GET", link)[0], 404)
+        self.assertEqual(self.store.link_versions, {})
+
+    def ready(self, key, token=None, name=None):
+        path = self.queued(key, progressive=False, token=token, name=name)
+        claim = self.claim_pass("detail")
+        self.outputs(claim)
+        self.assertEqual(self.work(claim, "POST", "finish")[0], 200)
+        return path
+
+    def put_link(self, path, kind="share", data=GLB, token=None):
+        return self.req("PUT", path + "/" + kind, data, token=token or self.phone,
+                        headers={"X-Content-SHA256": sha(data)})
+
+    def view_link(self, path):
+        share = SimpleNamespace(store=self.store, page=SharePage(), extend=lambda _: None)
+        return memory_request(ShareHandler, share, "GET", path)
+
+    def test_revoked_phone_links_end_without_removing_job(self):
+        self.start()
+        guest = self.guest()
+        path = self.ready("guest", guest)
+        owner_path = self.ready("owner")
+        owner_share = self.put_link(owner_path)[1]["path"]
+        links = [self.put_link(path, kind, token=guest)[1]["path"] for kind in ("share", "room")]
+        job = self.store.job(path.split("/")[-1])
+        with self.store.public_link(links[0].split("/")[-1], True) as opened:
+            self.admin("revoke", job["phone"])
+            for link in links:
+                self.assertEqual(self.view_link(link)[0], 404)
+                self.assertEqual(self.view_link(link + "/model.glb")[0], 404)
+            self.store.maintain()
+            self.assertEqual(opened.read(), GLB)
+        self.assertEqual(self.view_link(owner_share)[0], 200)
+        self.assertEqual(list(self.store.folder(job).glob("link-*.glb")), [])
+        self.assertEqual(self.store.db.execute(
+            "SELECT kind FROM links WHERE job_id=?", (job["id"],)).fetchall(), [])
+        self.assertEqual(self.store.source(job).read_bytes(), b"x")
+        self.check_revision(path, 1, False)
+
+    def test_revoke_before_publish_transaction_rejects_put(self):
+        self.start()
+        guest = self.guest()
+        path = self.ready("guest", guest)
+        job = self.store.job(path.split("/")[-1])
+        publish = self.store.publish_link
+        folder = self.store.folder(job)
+        before = sorted(folder.iterdir())
+
+        def revoke_then_publish(*args):
+            self.admin("revoke", job["phone"])
+            return publish(*args)
+
+        with patch.object(self.store, "publish_link", revoke_then_publish):
+            reply = self.put_link(path, token=guest)
+        self.assertEqual(reply[:2], self.put_link(path, token=guest)[:2])
+        self.assertEqual(reply[0], 401)
+        self.assertEqual(reply[1]["error"], "unauthorized")
+        self.assertEqual(sorted(folder.iterdir()), before)
+        self.assertEqual(self.store.reserved, 0)
+
+    def test_overlapping_share_changes_reject_stale_uploads(self):
+        self.start()
+        read = Handler.read
+        new_model = GLB[:-1] + b"2"
+        for initial, delete, replace in ((False, True, False), (True, True, True), (True, False, True)):
+            with self.subTest(initial=initial, delete=delete, replace=replace):
+                path = self.ready(str((initial, delete, replace)))
+                prior = self.put_link(path)[1]["path"] if initial else None
+                latest = []
+
+                def during_upload(handler, length):
+                    with patch.object(Handler, "read", read):
+                        if delete:
+                            self.assertEqual(self.req("DELETE", path + "/share", token=self.phone)[0], 204)
+                        if replace:
+                            latest.append(self.put_link(path, data=new_model)[1]["path"])
+                    return read(handler, length)
+
+                with patch.object(Handler, "read", during_upload):
+                    reply = self.put_link(path)
+                self.assertEqual(reply[0], 409)
+                self.assertEqual(reply[1]["error"], "link_changed")
+                job = self.store.job(path.split("/")[-1])
+                self.assertEqual(list(self.store.folder(job).glob(".result-*")), [])
+                if latest:
+                    self.assertEqual(self.view_link(latest[0] + "/model.glb")[:2], (200, new_model))
+                else:
+                    self.assertIsNone(self.store.link(job["id"], "share"))
+                if delete and prior:
+                    self.assertEqual(self.view_link(prior)[0], 404)
+                self.assertEqual(self.store.reserved, 0)
+
+    def test_guest_links_leave_room_for_owner(self):
+        self.start()
+        guest = self.guest()
+        path = self.ready("guest", guest)
+        owner_path = self.ready("owner")
+        self.args.store_bytes = 80
+        for kind in ("room", "share"):
+            self.assertEqual(self.put_link(path, kind, token=guest)[0], 507)
+        self.assertEqual(self.put_link(owner_path)[0], 200)
+
+    def test_delete_replies_outside_store_lock(self):
+        self.start()
+        path = self.ready("object")
+        self.assertEqual(self.put_link(path)[0], 200)
+        sendall = MemoryConnection.sendall
+
+        def check_lock(connection, data):
+            self.assertFalse(self.store.lock._is_owned())
+            sendall(connection, data)
+
+        with patch.object(MemoryConnection, "sendall", check_lock):
+            for url in (path + "/share", path):
+                self.assertEqual(self.req("DELETE", url, token=self.phone)[0], 204)
+
+    def test_failed_publication_removes_uncommitted_file(self):
+        self.start()
+        path = self.ready("object")
+        shared = self.put_link(path)[1]["path"]
+        job = self.store.job(path.split("/")[-1])
+        folder = self.store.folder(job)
+        before = sorted(folder.iterdir())
+        updated = GLB[:-1] + b"2"
+        with patch("server.sync_dir", side_effect=OSError(errno.ENOSPC, "no space")):
+            self.assertEqual(self.put_link(path, data=updated)[0], 507)
+        self.assertEqual(sorted(folder.iterdir()), before)
+        with self.store.db:
+            self.store.db.execute("""
+                CREATE TRIGGER reject_link BEFORE UPDATE ON links
+                BEGIN SELECT RAISE(ABORT, 'test failure'); END
+            """)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.put_link(path, data=updated)
+        self.assertEqual(sorted(folder.iterdir()), before)
+        self.assertEqual(self.view_link(shared + "/model.glb")[:2], (200, GLB))
+        self.assertEqual(self.store.reserved, 0)
+
+    def test_public_stream_extends_idle_deadline_up_to_ten_minutes(self):
+        streams = ShareServer.__new__(ShareServer)
+        streams.active = {}
+        streams.active_lock = threading.Lock()
+        idle, streaming = MagicMock(), MagicMock()
+        with patch("server.time.monotonic", return_value=0) as clock, patch("server.ThreadingMixIn.process_request"):
+            for request in (idle, streaming):
+                streams.process_request(request, ("proxy", 0))
+            clock.return_value = 4
+            streams.extend(streaming)
+            clock.return_value = 5
+            streams.service_actions()
+            idle.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+            streaming.shutdown.assert_not_called()
+            for tick in range(8, 600, 4):
+                clock.return_value = tick
+                streams.service_actions()
+                streams.extend(streaming)
+            clock.return_value = 599
+            streams.service_actions()
+            streaming.shutdown.assert_not_called()
+            clock.return_value = 600
+            streams.service_actions()
+            streaming.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+
+    def test_viewer_csp_matches_rendered_page(self):
+        self.start()
+        path = self.ready("object", name="<script>alert(1)</script>")
+        status, page, headers = self.view_link(self.put_link(path)[1]["path"])
+        self.assertEqual(status, 200)
+        for tag in (b"script", b"style"):
+            block = page.split(b"<" + tag + b">", 1)[1].split(b"</" + tag + b">", 1)[0]
+            digest = base64.b64encode(hashlib.sha256(block).digest())
+            self.assertIn(tag + b"-src 'sha256-" + digest + b"'", headers)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js required for viewer JavaScript")
+    def test_viewer_bounds_jpeg_and_stops_spinning_but_accepts_touch(self):
+        template = SharePage().template.decode()
+        script = template.split("<script>", 1)[1].split("load().catch(unavailable);", 1)[0]
+        mocks = """
+const assert = require("node:assert/strict");
+const events = {};
+const surface = {
+  addEventListener: (name, callback) => { events[name] = callback; },
+  setPointerCapture: () => {}
+};
+global.document = {querySelector: () => surface};
+global.matchMedia = () => ({matches: false, addEventListener: () => {}});
+global.addEventListener = () => {};
+global.performance = {now: () => 0};
+let queued;
+global.requestAnimationFrame = callback => { queued = callback; return 1; };
+"""
+        checks = """
+function jpeg(width, height) {
+  return Uint8Array.of(255, 216, 255, 192, 0, 8, 8, height >> 8, height & 255,
+    width >> 8, width & 255, 0, 255, 218, 0, 2, 255, 217);
+}
+assert.deepEqual(jpegSize(jpeg(4096, 4096)), [4096, 4096]);
+assert.throws(() => jpegSize(jpeg(4097, 20)));
+assert.throws(() => jpegSize(jpeg(20, 4097)));
+const yaws = [];
+interact(yaw => yaws.push(yaw));
+function render(time) {
+  const callback = queued;
+  queued = undefined;
+  callback(time);
+}
+render(1);
+render(51);
+assert.notEqual(yaws[0], yaws[1]);
+render(60001);
+assert.equal(queued, undefined);
+events.pointerdown({pointerId: 1, clientX: 0, clientY: 0});
+events.pointermove({pointerId: 1, clientX: 10, clientY: 0});
+render(60050);
+assert.notEqual(yaws[2], yaws[3]);
+assert.equal(queued, undefined);
+"""
+        subprocess.run(["node"], input=(mocks + script + checks).encode(), check=True)
+
+    def test_worker_restart_resends_requested_yield(self):
+        self.start()
+        path = self.queued("progressive")
+        first = self.claim_pass("fast")
+        self.outputs(first)
+        self.assertEqual(self.work(first, "POST", "finish")[0], 200)
+        refine = self.claim_pass("detail")
+        waiting = self.queued("later")
+        self.assertTrue(self.work(refine, "POST", "heartbeat", {})[1]["yield"])
+        held = self.data / "lease.json"
+        held.write_text(json.dumps(dict(id=refine["id"], lease=refine["lease"])))
+        self.assertEqual(self.req("DELETE", waiting, token=self.phone)[0], 204)
+        self.store.db.close()
+        self.store.instance.close()
+        self.start()
+        actions = []
+
+        def call(method, url, body, token):
+            self.assertTrue(url.startswith(path + "/"))
+            self.assertEqual(token, refine["lease"])
+            action = url.rsplit("/", 1)[-1]
+            actions.append(action)
+            status, result, _ = self.work(refine, method, action, body)
+            self.assertEqual(status, 200)
+            return result
+
+        give_back(SimpleNamespace(call=call), held)
+        self.assertEqual(actions[-1], "yield")
+        self.assertFalse(held.exists())
+        self.check_revision(path, 1, True)
+        self.assertEqual(self.store.job(refine["id"])["refine_attempts"], 0)
+
+    def test_expired_requested_yield_preserves_attempt(self):
+        self.start()
+        path = self.queued("progressive")
+        first = self.claim_pass("fast")
+        self.outputs(first)
+        self.assertEqual(self.work(first, "POST", "finish")[0], 200)
+        refine = self.claim_pass("detail")
+        self.queued("later")
+        self.assertTrue(self.work(refine, "POST", "heartbeat", {})[1]["yield"])
+        expires = self.store.job(refine["id"])["expires"]
+        with patch("server.now", return_value=expires):
+            self.store.maintain()
+        self.check_revision(path, 1, True)
+        self.assertEqual(self.store.job(refine["id"])["refine_attempts"], 0)
 
     def test_links_replace_end_expire_escape_and_count_for_quota(self):
         with patch("server.now", return_value=100) as clock:

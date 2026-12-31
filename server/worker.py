@@ -349,9 +349,14 @@ def give_back(client, held):
     """Return the job of a worker that stopped midway, so it runs again before later ones."""
     try:
         job = json.loads(held.read_text())
-        client.call("POST", "/jobs/" + job["id"] + "/fail", dict(
-            permanent=False, code="worker_restarted",
-            message="Pekerja terputus saat membuat model."), job["lease"])
+        path = "/jobs/" + job["id"]
+        reply = client.call("POST", path + "/heartbeat", {}, job["lease"])
+        if reply and reply.get("yield") is True:
+            client.call("POST", path + "/yield", None, job["lease"])
+        else:
+            client.call("POST", path + "/fail", dict(
+                permanent=False, code="worker_restarted",
+                message="Pekerja terputus saat membuat model."), job["lease"])
     except (LeaseLost, ValueError):
         pass
     except APIError as error:

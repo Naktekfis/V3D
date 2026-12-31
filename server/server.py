@@ -31,6 +31,7 @@ SHARE_LIMIT = 10 * MIB
 ROOM_SECONDS = 3600
 SHARE_CLIENTS = 12
 SHARE_TIMEOUT = 5  # Seconds for a request, then for every part of the model the phone accepts.
+SHARE_TOTAL_SECONDS = 10 * 60
 PUMP = 64 * 1024
 CHUNK_WAIT = 15  # Seconds for a free chunk slot; the phone gives up on a reply after 30.
 DRAIN = 16 * MIB
@@ -105,6 +106,7 @@ class Store:
         self.owner_chunks = threading.BoundedSemaphore(1)  # Slow guests cannot hold this one.
         self.reserved = 0
         self.source_hashes = {}
+        self.link_versions = {}
         self.redeem_lock = threading.Lock()
         self.redeem_budget = REDEEM_BURST
         self.redeem_updated = time.monotonic()
@@ -215,7 +217,8 @@ class Store:
 
     def check_phone(self, phone):
         if phone != OWNER and not self.db.execute(
-                "SELECT 1 FROM phones WHERE id=? AND token_hash IS NOT NULL", (phone,)).fetchone():
+                "SELECT 1 FROM phones WHERE id=? AND revoked=0 AND token_hash IS NOT NULL",
+                (phone,)).fetchone():
             raise unauthorized()
 
     def folder(self, job):
@@ -306,8 +309,11 @@ class Store:
                    WHERE (state='running' OR refine_state='running') AND expires<=?""", (timestamp,)
             ).fetchall()
             for job in expired:
-                self.requeue(job, timestamp, "lease_expired",
-                             "Pekerja terputus saat membuat model.")
+                if job["outcome"] == "yield_requested":
+                    self.requeue(job, timestamp, None, None, "yield")
+                else:
+                    self.requeue(job, timestamp, "lease_expired",
+                                 "Pekerja terputus saat membuat model.")
             terminal = self.db.execute("""
                 SELECT * FROM jobs WHERE state IN ('ready','failed') AND updated<=?
                     AND (refine_state IS NULL OR refine_state='finished')
@@ -320,8 +326,11 @@ class Store:
                 (timestamp - self.args.upload_seconds,)).fetchall()
             for job in abandoned:
                 self.remove(job)
-            expired_links = self.db.execute("SELECT * FROM links WHERE expires<=?",
-                                            (timestamp,)).fetchall()
+            expired_links = self.db.execute("""
+                SELECT links.* FROM links JOIN jobs ON jobs.id=links.job_id
+                LEFT JOIN phones ON phones.id=jobs.phone
+                WHERE links.expires<=? OR phones.revoked=1
+            """, (timestamp,)).fetchall()
             for link in expired_links:
                 self.end_link(link["job_id"], link["kind"])
 
@@ -330,6 +339,8 @@ class Store:
             self.db.execute("DELETE FROM links WHERE job_id=?", (job["id"],))
             self.db.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
         self.source_hashes.pop(job["id"], None)
+        for kind in ("share", "room"):
+            self.link_versions.pop((job["id"], kind), None)
         shutil.rmtree(self.folder(job))
 
     def link(self, job_id, kind):
@@ -350,15 +361,26 @@ class Store:
                  else secrets.token_urlsafe(32))
         expires = timestamp + ROOM_SECONDS if kind == "room" else None
         target = self.folder(job) / ("link-" + secrets.token_hex(16) + ".glb")
-        temp.replace(target)
-        sync_dir(target.parent)
-        with self.db:
-            self.db.execute("""
-                INSERT INTO links(job_id, kind, token, token_hash, filename, expires)
-                VALUES(?,?,?,?,?,?)
-                ON CONFLICT(job_id,kind) DO UPDATE SET token=excluded.token, token_hash=excluded.token_hash,
-                    filename=excluded.filename, expires=excluded.expires
-            """, (job["id"], kind, token, digest(token.encode()), target.name, expires))
+        moved = False
+        try:
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                self.check_phone(job["phone"])
+                temp.replace(target)
+                moved = True
+                sync_dir(target.parent)
+                self.db.execute("""
+                    INSERT INTO links(job_id, kind, token, token_hash, filename, expires)
+                    VALUES(?,?,?,?,?,?)
+                    ON CONFLICT(job_id,kind) DO UPDATE SET token=excluded.token, token_hash=excluded.token_hash,
+                        filename=excluded.filename, expires=excluded.expires
+                """, (job["id"], kind, token, digest(token.encode()), target.name, expires))
+        except Exception:
+            if moved:
+                target.unlink(missing_ok=True)
+            raise
+        key = (job["id"], kind)
+        self.link_versions[key] = self.link_versions.get(key, 0) + 1
         if prior:
             (target.parent / prior["filename"]).unlink(missing_ok=True)
         return "/s/" + token
@@ -367,8 +389,10 @@ class Store:
         with self.lock:
             link = self.db.execute("""
                 SELECT links.*, jobs.request FROM links JOIN jobs ON jobs.id=links.job_id
+                LEFT JOIN phones ON phones.id=jobs.phone
                 WHERE links.token_hash=? AND (links.expires IS NULL OR links.expires>?)
-            """, (digest(token.encode()), now())).fetchone()
+                    AND (jobs.phone=? OR (phones.revoked=0 AND phones.token_hash IS NOT NULL))
+            """, (digest(token.encode()), now(), OWNER)).fetchone()
             if link is None or not hmac.compare_digest(link["token"], token):
                 return None
             if model:
@@ -686,6 +710,8 @@ class Handler(BaseHTTPRequestHandler):
                 if job["state"] != "ready":
                     raise Error(404, "not_found", "Model is not ready")
                 limit = SHARE_LIMIT
+                key = (job_id, name)
+                link_version = store.link_versions.get(key, 0)
             else:
                 store.active(job, lease)
                 limit = MODEL_LIMIT[store.pass_preset(job)] if model else MIB
@@ -693,7 +719,7 @@ class Handler(BaseHTTPRequestHandler):
             if not length:
                 raise bad("Result is empty")
             # A full upload quota must not discard a finished reconstruction.
-            store.space(length, budget=link)
+            store.space(length, budget=link, guest=link and phone != OWNER)
             temp = store.folder(job) / (".result-" + secrets.token_hex(16))
             file = temp.open("xb")
             store.reserved += length
@@ -720,7 +746,9 @@ class Handler(BaseHTTPRequestHandler):
             with store.lock:
                 job = store.job(job_id, phone, own=link)
                 if link:
-                    store.check_phone(phone)
+                    if store.link_versions.get(key, 0) != link_version:
+                        store.check_phone(phone)
+                        raise Error(409, "link_changed", "Link changed during upload")
                     response = dict(path=store.publish_link(job, name, temp))
                 else:
                     store.active(job, lease)
@@ -759,12 +787,15 @@ class Handler(BaseHTTPRequestHandler):
                 timestamp = now()
                 refine = job["refine_state"] == "running"
                 if action == "heartbeat":
+                    outcome = job["outcome"]
+                    # Recovery must see the request even after the first-pass queue drains.
+                    if refine and (outcome == "yield_requested" or store.first_pass_waits()):
+                        outcome = "yield_requested"
+                        response["yield"] = True
                     with store.db:
                         store.db.execute("""
-                            UPDATE jobs SET expires=?, stage=COALESCE(?,stage), updated=? WHERE id=?
-                        """, (timestamp + store.args.lease_seconds, stage, timestamp, job_id))
-                    if refine and store.first_pass_waits():
-                        response["yield"] = True
+                            UPDATE jobs SET expires=?, stage=COALESCE(?,stage), updated=?, outcome=? WHERE id=?
+                        """, (timestamp + store.args.lease_seconds, stage, timestamp, outcome, job_id))
                 elif action == "finish":
                     if not all(store.result(job, name, refine).is_file() for name in RESULTS):
                         raise Error(409, "missing_results", "Both results are required")
@@ -909,8 +940,8 @@ class Handler(BaseHTTPRequestHandler):
                     if job["state"] == "running":
                         raise Error(409, "job_running", "Job is running")
                     store.remove(job)
-                    return self.reply(204)
-                result = store.object(job)
+                else:
+                    result = store.object(job)
             elif action == "source":
                 store.active(job, lease)
                 file = store.source(job).open("rb")
@@ -920,8 +951,11 @@ class Handler(BaseHTTPRequestHandler):
                 file = store.published(job, action).open("rb")
             elif action == "share":
                 store.check_phone(phone)
+                key = (job_id, action)
+                store.link_versions[key] = store.link_versions.get(key, 0) + 1
                 store.end_link(job_id, action)
-                return self.reply(204)
+        if method == "DELETE":
+            return self.reply(204)
         if action == "job":
             return self.reply(200, result)
         if action == "source":
@@ -1108,14 +1142,16 @@ class ShareServer(ThreadingMixIn, HTTPServer):
 
     def extend(self, request):
         with self.active_lock:
-            self.active[request] = time.monotonic() + SHARE_TIMEOUT
+            _, latest = self.active[request]
+            self.active[request] = (min(time.monotonic() + SHARE_TIMEOUT, latest), latest)
 
     def process_request(self, request, address):
         with self.active_lock:
             if len(self.active) >= SHARE_CLIENTS:
                 self.shutdown_request(request)
                 return
-            self.active[request] = time.monotonic() + SHARE_TIMEOUT
+            started = time.monotonic()
+            self.active[request] = (started + SHARE_TIMEOUT, started + SHARE_TOTAL_SECONDS)
         request.settimeout(SHARE_TIMEOUT)
         try:
             super().process_request(request, address)
@@ -1137,7 +1173,7 @@ class ShareServer(ThreadingMixIn, HTTPServer):
     def service_actions(self):
         timestamp = time.monotonic()
         with self.active_lock:
-            for request, deadline in self.active.items():
+            for request, (deadline, _) in self.active.items():
                 if timestamp >= deadline:
                     try:
                         request.shutdown(socket.SHUT_RDWR)

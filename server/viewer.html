@@ -256,13 +256,14 @@ function renderer(gl, mesh, bitmap) {
 function interact(draw) {
   let yaw = 0.35, pitch = 0.15, zoom = 3.2, touched = false, last = 0, frame = 0;
   const pointers = new Map();
-  const spin = () => !touched && !motion.matches;
+  const spinUntil = performance.now() + 60000;
+  const spin = time => time < spinUntil && !touched && !motion.matches;
   function render(time) {
     frame = 0;
-    if (spin() && last) yaw = (yaw + Math.min(time - last, 50) * 0.00035) % (2 * Math.PI);
+    if (spin(time) && last) yaw = (yaw + Math.min(time - last, 50) * 0.00035) % (2 * Math.PI);
     last = time;
     draw(yaw, pitch, zoom);
-    if (spin()) schedule();
+    if (spin(time)) schedule();
   }
   function schedule() {
     if (!frame) frame = requestAnimationFrame(render);

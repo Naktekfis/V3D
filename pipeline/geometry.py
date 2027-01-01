@@ -479,11 +479,13 @@ def build_mesh(vertices, faces, step, triangles):
     vertices = smooth(vertices, faces, base, 15)
     # The simplifier stops at an absolute error, so millimetres would keep too many faces.
     scale = np.ptp(vertices, axis=0).max()
-    for target in (triangles, 0.9 * triangles, 0.75 * triangles):
+    # A gentle simplifier can stall just above the limit whatever the target, so later tries are firmer.
+    for part, firmness in ((1, 3), (0.9, 3), (0.75, 3), (1, 5), (0.9, 5), (0.75, 7)):
+        target = part * triangles
         reduced, small = vertices, faces
         if len(faces) > target:
             reduced, small = fast_simplification.simplify(
-                (vertices / scale).astype(np.float32), faces.astype(np.int32), target_count=int(target), agg=3)
+                (vertices / scale).astype(np.float32), faces.astype(np.int32), target_count=int(target), agg=firmness)
             reduced = np.asarray(reduced, np.float64) * scale
         reduced, small = largest_piece(reduced, small)
         reduced[reduced[:, 2] < base + 0.6 * step, 2] = base

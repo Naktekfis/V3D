@@ -104,6 +104,7 @@ class MainActivity : Activity() {
     private var cameraMode = "video"
     private var modelWork: Future<*>? = null
     private var busyProgress: ProgressBar? = null
+    private var roomOpened = 0L
     private var busyLabel: TextView? = null
     private var workToken = 0L
     private var tidyPreview: Future<*>? = null
@@ -190,6 +191,20 @@ class MainActivity : Activity() {
         model?.resume()
         main.removeCallbacks(refresh)
         main.post(refresh)
+        // Google's viewer closes without a word when it cannot start.
+        val stayed = SystemClock.elapsedRealtime() - roomOpened
+        roomOpened = 0L
+        if (stayed < 8_000) ask("Ruangan tertutup sendiri",
+            "Perbarui aplikasi Google dan Google Play Services for AR di Play Store, lalu coba lagi.",
+            Choice("Buka Play Store", Choice.Kind.MAIN) { openStore("com.google.ar.core") }, Choice("Nanti saja"))
+    }
+
+    private fun openStore(app: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$app")))
+        } catch (_: ActivityNotFoundException) {
+            tell("Play Store belum tersedia", "Perbarui aplikasinya dari pengaturan HP.")
+        }
     }
 
     override fun onPause() {
@@ -1761,6 +1776,7 @@ class MainActivity : Activity() {
             }, done = { uri ->
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW, uri).setPackage(google))
+                    roomOpened = SystemClock.elapsedRealtime()
                 } catch (_: ActivityNotFoundException) {
                     missingGoogle()
                 }

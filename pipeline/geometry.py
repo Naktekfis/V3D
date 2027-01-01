@@ -176,22 +176,68 @@ def support_plane(points, centre, up, radius):
     return normal, float((centre + radius * origin) @ normal)
 
 
-def outside_votes(views, i, mask, points):
-    """0 inside the silhouette to 1 outside, and whether the view sees the point."""
+def run_workers(work, items, workers):
+    """Call work on every item from several threads, with OpenCV held to one thread each."""
+    if workers <= 1:
+        for item in items:
+            work(item)
+        return
+    previous = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for _ in pool.map(work, items):
+                pass
+    finally:
+        cv2.setNumThreads(previous)
+
+
+def trusted_area(mask):
+    """Lowest and highest pixel position whose vote counts."""
     size = mask.shape[1], mask.shape[0]
-    pixel, depth = views.project(i, points)
     # Outside the photo is unknown, and so is a band along an edge that cuts the object.
     band = 0.02 * max(size)
     left, right = (band * bool(np.any(line > 127)) for line in (mask[:, 0], mask[:, -1]))
     top, bottom = (band * bool(np.any(line > 127)) for line in (mask[0], mask[-1]))
     # Array bounds preserve the float64 comparison from the broadcast tuple bounds.
-    low = np.array([left, top])
-    high = np.array([size[0] - 1 - right, size[1] - 1 - bottom])
-    x, y = pixel.T
-    seen = (x > low[:1]) & (y > low[1:]) & (x < high[:1]) & (y < high[1:]) & (depth > 0)
+    return np.array([left, top]), np.array([size[0] - 1 - right, size[1] - 1 - bottom])
+
+
+def mask_votes(mask, pixel):
     maps = np.pad(pixel, ((0, -len(pixel) % 1024), (0, 0))).reshape(-1, 1024, 2).astype(np.float32)
     inside = cv2.remap(mask, maps, None, cv2.INTER_LINEAR).ravel()[:len(pixel)]
-    return np.where(seen, np.clip((127.5 - inside) / 116, 0, 1), 0).astype(np.float32), seen
+    return np.clip((127.5 - inside) / 116, 0, 1)
+
+
+def outside_votes(views, i, mask, points):
+    """0 inside the silhouette to 1 outside, and whether the view sees the point."""
+    pixel, depth = views.project(i, points)
+    low, high = trusted_area(mask)
+    x, y = pixel.T
+    seen = (x > low[:1]) & (y > low[1:]) & (x < high[:1]) & (y < high[1:]) & (depth > 0)
+    return np.where(seen, mask_votes(mask, pixel), 0).astype(np.float32), seen
+
+
+def block_votes(views, i, mask, centres, radius):
+    """Least and most outside vote anywhere within a radius of each centre, and whether
+    the view surely and possibly sees all of it."""
+    pixel, depth = views.project(i, centres)
+    # How far a point within the radius can lie from its centre in the photo: for a pixel row u = a.p / c.p
+    # of the matrix, that is |a - u c| radius / (depth - |c| radius). One pixel more covers interpolation.
+    a, c = views.matrices[i, :2, :3], views.matrices[i, 2, :3]
+    middle, nearer = a @ c / (c @ c), np.linalg.norm(c) * radius
+    front = depth > 1.5 * nearer
+    slant = np.sqrt((a ** 2).sum(axis=1) - middle ** 2 * (c @ c) + (c @ c) * (pixel + 0.5 - middle) ** 2)
+    reach = 1 + slant * (radius / (np.where(front, depth, np.inf) - nearer))[:, None]
+    low, high = trusted_area(mask)
+    sure = front & ((pixel > low + reach) & (pixel < high - reach)).all(axis=1)
+    maybe = ~front | ((pixel > low - reach) & (pixel < high + reach)).all(axis=1)
+    least, most = np.zeros(len(pixel), np.float32), maybe.astype(np.float32)
+    if sure.any():
+        kernel = np.ones((2 * int(np.ceil(reach[sure].max())) + 1,) * 2, np.uint8)
+        least[sure] = mask_votes(cv2.dilate(mask, kernel), pixel[sure])
+        most[sure] = mask_votes(cv2.erode(mask, kernel), pixel[sure])
+    return least, most, sure, maybe
 
 
 def grid_points(axes, origin, low, shape, step):
@@ -232,20 +278,6 @@ def carve(views, masks, centre, up, radius, plane, resolution, tolerance, warnin
     Exact poses and plane, as from a mat, let fewer photos decide the shape.
     """
     threads = min(4, threads)
-
-    def run_workers(work, items, workers):
-        if workers <= 1:
-            for item in items:
-                work(item)
-            return
-        previous = cv2.getNumThreads()
-        cv2.setNumThreads(1)
-        try:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                for _ in pool.map(work, items):
-                    pass
-        finally:
-            cv2.setNumThreads(previous)
 
     vertical = plane[0] if plane else up
     axes = level_axes(vertical, views.eyes - centre)
@@ -315,11 +347,55 @@ def carve(views, masks, centre, up, radius, plane, resolution, tolerance, warnin
     extent = (last - first) * step
     step = float(extent.max() / resolution)
     shape = tuple(np.ceil(extent / step).astype(int) + 1)
-    field = np.empty(shape, np.float32)
+    foot = round(0.1 * shape[2])
 
-    def fill_slab(start):
-        slab = (min(16, shape[0] - start), *shape[1:])
-        points = grid_points(axes, centre, corner + (start * step, 0, 0), slab, step)
+    # Most blocks of voxels lie wholly inside or outside. Bounds on their votes prove which,
+    # so only blocks that the surface may cross need a vote for every voxel.
+    size = 4
+    blocks = tuple(-(-n // size) for n in shape)
+    field = np.empty([n * size for n in blocks], np.float32)
+    crossed = np.empty(blocks, bool)
+    # From the middle of a block to its outermost voxels.
+    radius = (size - 1) / 2 * np.sqrt(3) * step
+
+    def sort_blocks(start):
+        slab = (min(4, blocks[0] - start), *blocks[1:])
+        centres = grid_points(axes, centre, corner + (size - 1) / 2 * step + (start * size * step, 0, 0),
+                              slab, size * step)
+        least, most = np.zeros((2, len(centres)), np.float32)
+        surely, possibly = np.zeros((2, len(centres)), np.int16)
+        for i in used:
+            low_vote, high_vote, sure, maybe = block_votes(views, i, masks[i], centres, radius)
+            least += low_vote
+            most += high_vote
+            surely += sure
+            possibly += maybe
+        count = np.maximum(possibly, 1)
+        least, most = least / count, most / count
+        least[possibly < 0.25 * len(used)] = 1
+        most[surely < 0.25 * len(used)] = 1
+        # The layers near the ground also need exact votes up to the level that fills notches.
+        limit = np.full(slab, tolerance, np.float32)
+        limit[:, :, :foot // size + 1] = max(tolerance, 0.2)
+        outside = least.reshape(slab) >= limit
+        part = slice(start, start + slab[0])
+        crossed[part] = ~outside & (most.reshape(slab) >= tolerance)
+        value = np.where(outside, least.reshape(slab), most.reshape(slab))
+        field[start * size:(start + slab[0]) * size] = value.repeat(size, 0).repeat(size, 1).repeat(size, 2)
+
+    run_workers(sort_blocks, range(0, blocks[0], 4), threads)
+    # The surface also runs between blocks and along the edge of the grid. The blur moves it by at most 3 voxels
+    # and reads 3 more, so two blocks around it cover every value that counts.
+    inside = field[::size, ::size, ::size] < tolerance
+    crossed = nd.binary_dilation(crossed | inside & ~nd.binary_erosion(inside), np.ones((3, 3, 3)), iterations=2)
+    # Notches are filled with the votes of this layer.
+    crossed[:, :, foot // size] = True
+    crossed = np.argwhere(crossed) * size
+    offsets = np.argwhere(np.ones((size,) * 3))
+
+    def fill_blocks(start):
+        index = (crossed[start:start + 1024, None] + offsets).reshape(-1, 3)
+        points = ((corner + index * step) @ axes.T + centre).astype(np.float32)
         total, visible = np.zeros(len(points), np.float32), np.zeros(len(points), np.int16)
         for i in used:
             outside, inside_frame = outside_votes(views, i, masks[i], points)
@@ -327,15 +403,12 @@ def carve(views, masks, centre, up, radius, plane, resolution, tolerance, warnin
             visible += inside_frame
         total /= np.maximum(visible, 1)
         total[visible < 0.25 * len(used)] = 1
-        field[start:start + slab[0]] = total.reshape(slab)
+        field[tuple(index.T)] = total
 
-    # Grid construction can hold three float64 coordinates in three arrays per voxel.
-    slab_bytes = min(16, shape[0]) * shape[1] * shape[2] * 72
-    workers = min(threads, 1 + (100 << 20) // slab_bytes)
-    run_workers(fill_slab, range(0, shape[0], 16), workers)
+    run_workers(fill_blocks, range(0, len(crossed), 1024), threads)
+    field = field[:shape[0], :shape[1], :shape[2]]
     # Some masks lose a dark or clear edge on the ground, which leaves a notch between the points
     # that stand. Fill it from just above unless many views see through it.
-    foot = round(0.1 * shape[2])
     for layer in range(foot):
         level = field[:, :, layer]
         standing = np.argwhere(level < tolerance)[:, ::-1].astype(np.int32)

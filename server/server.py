@@ -1122,11 +1122,17 @@ class ShareHandler(BaseHTTPRequestHandler):
             return self.send_error(404)
         if not model:
             return self.html(200, self.server.page.render(content))
+        # Shows whether a viewer came for the model at all. The address stays out of the log: it is the key.
+        print("Model", self.command, repr(self.headers.get("User-Agent", "")[:80]), flush=True)
         with content:
             self.headers_for(200, "model/gltf-binary", os.fstat(content.fileno()).st_size)
+            if self.command == "HEAD":
+                return
             for data in iter(lambda: content.read(PUMP), b""):
                 self.wfile.write(data)
                 self.server.extend(self.request)
+
+    do_HEAD = do_GET  # viewers may ask for the size first
 
 
 class ShareServer(ThreadingMixIn, HTTPServer):

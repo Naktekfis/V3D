@@ -1257,6 +1257,10 @@ assert.equal(queued, undefined);
                               b"Referrer-Policy: no-referrer", b"X-Robots-Tag: noindex"):
                     self.assertIn(field, response[2])
             self.assertEqual(view(model_url)[:2], (200, GLB))
+            for url, size in (model_url, len(GLB)), (share, len(page)):
+                status, body, headers = memory_request(ShareHandler, share_server, "HEAD", url)
+                self.assertEqual((status, body), (200, b""))
+                self.assertIn(b"Content-Length: %d\r\n" % size, headers + b"\r\n")
             self.assertEqual(view("/" + share)[0], 404)
             self.assertEqual(view(share + "?name=object")[0], 404)
             updated = GLB[:-1] + b"b"

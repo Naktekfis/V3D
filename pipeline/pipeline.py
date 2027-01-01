@@ -218,7 +218,8 @@ def reconstruct_capture(kind, source, preset, work):
         if mat and not measured:
             warnings.append(UNCLEAR_SIZE)
     with metrics.stage("texture"):
-        atlas, uv, textured = bake(views, images, masks, used, frame, vertices, faces, settings.atlas)
+        atlas, uv, textured = bake(views, images, masks, used, frame, vertices, faces, settings.atlas,
+                                   settings.threads)
         compromises.append(f"Model disederhanakan menjadi {len(faces)} segitiga dengan tekstur {settings.atlas} piksel.")
     with metrics.stage("export"):
         triangles, points = export_model(work / "model.glb", vertices, faces, uv, atlas, settings, compromises)

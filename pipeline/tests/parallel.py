@@ -21,6 +21,7 @@ from segmenter import HELPER
 
 import geometry
 import masks
+import texture
 
 
 def carve_scene(count=12, resolution=96):
@@ -147,6 +148,18 @@ def test_block_bounds():
     assert tight > 100, "no bound is tight, so this proves nothing"
 
 
+def test_bake(folder):
+    views, silhouettes, photos = scene(np.random.default_rng(7), count=12)
+    for name, photo in zip(views.names, photos):
+        cv2.imwrite(str(folder / name), photo)
+    vertices, faces, frame, used, step = geometry.carve(
+        views, silhouettes, views.world @ [0, 0, .8] + views.shift, views.world[:, 2], 1.05, None, 64, .07, [])
+    vertices, faces = geometry.build_mesh(vertices, faces, step, 1500)
+    one, four = (texture.bake(views, folder, silhouettes, used, frame, vertices, faces, 256, threads)
+                 for threads in (1, 4))
+    assert np.array_equal(one[0], four[0]) and np.array_equal(one[1], four[1]) and one[2] == four[2]
+
+
 def old_outside_votes(views, mask, points):
     size = mask.shape[1], mask.shape[0]
     pixel, depth = views.project(0, points)
@@ -248,4 +261,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         test_segment_order(Path(directory))
         test_gpu_failure(Path(directory))
+        test_bake(Path(directory))
     print("PASS parallel")

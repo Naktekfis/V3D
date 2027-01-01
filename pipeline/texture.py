@@ -5,6 +5,8 @@ import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
+from geometry import run_workers
+
 GUTTER = 3
 
 
@@ -262,7 +264,7 @@ def visible(views, i, mask, photo, points, normals, texels, tolerance):
     return quality, pixel, nearest
 
 
-def bake(views, images, masks, used, frame, vertices, faces, edge):
+def bake(views, images, masks, used, frame, vertices, faces, edge, threads=1):
     """Returns atlas, UVs per face corner, and the share of surface texels seen."""
     axes, origin = frame
     uv = unwrap(vertices, faces, edge)
@@ -278,14 +280,19 @@ def bake(views, images, masks, used, frame, vertices, faces, edge):
 
     quality = np.zeros((len(used), len(vertices)), np.float32)
     colours = np.zeros((len(used), len(vertices), 3), np.float32)
-    depths = []
-    for k, i in enumerate(used):
+    depths = [None] * len(used)
+
+    def look(job):
+        k, i = job
         photo = cv2.imread(str(images / views.names[i]))
         quality[k], pixel, nearest = visible(views, i, masks[i], photo, world, normals, texels, tolerance)
-        depths.append(nearest)
+        depths[k] = nearest
         # Compare views on blurred photos, which tolerates small misalignment.
         seen = quality[k] > 0
         colours[k, seen] = sample(cv2.GaussianBlur(photo, (0, 0), 3), pixel[seen])
+
+    jobs = list(enumerate(used))
+    run_workers(look, jobs, threads)
     gains = balance(colours, quality)
     share = choose_views(quality, links)
     known = quality.max(axis=0) > 0
@@ -293,21 +300,32 @@ def bake(views, images, masks, used, frame, vertices, faces, edge):
 
     colour = np.zeros((len(texels), 3), np.float32)
     total = np.zeros(len(texels), np.float32)
-    for k, i in enumerate(used):
+    painted = {}
+
+    def paint(job):
+        k, i = job
         amount = np.einsum("ni,ni->n", weight, share[k][corners])
         at = np.flatnonzero(amount > 1e-3)
-        if len(at):
-            photo = cv2.imread(str(images / views.names[i]))
-            mask = masks[i]
-            pixel, depth = views.project(i, texels[at])
-            bounds = min(mask.shape[0], photo.shape[0]), min(mask.shape[1], photo.shape[1])
-            within = photo_pixels(pixel, depth, bounds)
-            at, pixel, depth = at[within], pixel[within], depth[within]
-            good = ((depth < depths[k][depth_cells(pixel, mask.shape[1])] + tolerance)
-                    & (sample(safe_mask(mask), pixel)[:, 0] > 127))
-            at = at[good]
-            colour[at] += amount[at, None] * gains[k] * sample(photo, pixel[good])
-            total[at] += amount[at]
+        if not len(at):
+            return
+        photo = cv2.imread(str(images / views.names[i]))
+        mask = masks[i]
+        pixel, depth = views.project(i, texels[at])
+        bounds = min(mask.shape[0], photo.shape[0]), min(mask.shape[1], photo.shape[1])
+        within = photo_pixels(pixel, depth, bounds)
+        at, pixel, depth = at[within], pixel[within], depth[within]
+        good = ((depth < depths[k][depth_cells(pixel, mask.shape[1])] + tolerance)
+                & (sample(safe_mask(mask), pixel)[:, 0] > 127))
+        at = at[good]
+        painted[k] = at, amount[at, None] * gains[k] * sample(photo, pixel[good]), amount[at]
+
+    # Add a few photos at a time and in order, so memory stays low and the sums never change.
+    for start in range(0, len(jobs), 8):
+        run_workers(paint, jobs[start:start + 8], threads)
+        for k in sorted(painted):
+            at, light, amount = painted.pop(k)
+            colour[at] += light
+            total[at] += amount
     # Fade in diffuse colour without copying three vertex colours per atlas texel at once.
     del depths
     for start in range(0, len(total), 65536):

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run every automated test in parallel and keep one log per part.
-# Usage: tests/run.sh [server] [algorithm] [android]; no names means all.
+# Usage: tests/run.sh [server] [algorithm] [android] [recordings]; no names means all but recordings.
+# recordings rebuilds real objects from data/rekaman-uji, which is not in Git, and takes a few minutes.
 # The algorithm part needs pipeline/requirements.txt in .venv, or PYTHON set to another interpreter.
 # The android part needs JDK 17 in JAVA_HOME and the SDK in ANDROID_HOME.
 set -u
@@ -20,7 +21,7 @@ start() {
 }
 
 for part in "${@:-all}"; do
-    case $part in server|algorithm|android|all) ;; *) echo "Unknown part: $part" >&2; exit 2 ;; esac
+    case $part in server|algorithm|android|recordings|all) ;; *) echo "Unknown part: $part" >&2; exit 2 ;; esac
     if [[ $part == server || $part == all ]]; then
         start server python3 server/test_server.py
     fi
@@ -34,6 +35,9 @@ for part in "${@:-all}"; do
         start segmenter "$python" pipeline/tests/segmenter.py
         start nvdec "$python" pipeline/tests/nvdec.py
         start parallel "$python" pipeline/tests/parallel.py
+    fi
+    if [[ $part == recordings ]]; then
+        start recordings "$python" pipeline/tests/recordings.py
     fi
     if [[ $part == android || $part == all ]]; then
         start android android/gradlew -p android --console=plain --no-daemon testDebugUnitTest

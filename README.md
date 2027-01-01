@@ -101,5 +101,5 @@ The release build needs `release.store` and `release.password` in `android/local
 ```sh
 tests/run.sh                    # everything, in parallel
 tests/run.sh server algorithm   # only some parts
-tests/run.sh recordings         # real recordings against accepted results, a few minutes
+tests/run.sh recordings         # real recordings against accepted results, about 10 minutes
 ```

@@ -50,13 +50,20 @@ internal data class Item(
     val tidy: Tidy? = null,
     val tidyFile: String = "",
     val tidiedSize: List<Float> = emptyList(),
-    val hasLink: Boolean = false
+    val hasLink: Boolean = false,
+    val processingSince: Long = 0
 ) {
     val total get() = sizes.sum()
     val needsSync get() = deleting || refining || state !in listOf("ready", "failed")
     val latestRevision get() = better?.revision ?: revision
     val result get() = ModelResult(revision, modelBytes, metrics, modelFile)
     val displayedFile get() = tidyFile.ifEmpty { modelFile }
+
+    fun withSyncState(next: String, now: Long) = copy(state = next, processingSince = when {
+        next == "uploading" -> 0
+        next == "running" && state != "running" && processingSince == 0L -> now
+        else -> processingSince
+    })
 
     fun withResult(result: ModelResult) = copy(revision = result.revision, modelBytes = result.bytes,
         metrics = result.metrics, modelFile = result.file)
@@ -70,6 +77,7 @@ internal data class Item(
         .put("progressive", progressive).put("revision", revision).put("refining", refining)
         .put("modelFile", modelFile).put("better", better?.json()).put("tidy", tidy?.json())
         .put("tidyFile", tidyFile).put("tidiedSize", JSONArray(tidiedSize)).put("hasLink", hasLink)
+        .put("processingSince", processingSince)
 
     companion object {
         fun from(json: JSONObject): Item {
@@ -87,7 +95,7 @@ internal data class Item(
                 json.optString("modelFile"), json.optJSONObject("better")?.let(ModelResult::from),
                 json.optJSONObject("tidy")?.let(::readTidy), json.optString("tidyFile"),
                 json.optJSONArray("tidiedSize")?.let { List(it.length()) { axis -> it.getDouble(axis).toFloat() } }.orEmpty(),
-                json.optBoolean("hasLink")
+                json.optBoolean("hasLink"), json.optLong("processingSince")
             )
         }
     }
@@ -208,7 +216,7 @@ internal class Store(context: Context) {
     fun beginRemote(id: String): Item? = synchronized(lock) {
         val item = item(id) ?: return@synchronized null
         if (item.deleting) return@synchronized null
-        item.copy(remoteStarted = true).also(::write)
+        item.copy(remoteStarted = true, processingSince = 0).also(::write)
     }
 
     fun publish(id: String, partial: File, result: ModelResult, refining: Boolean): Pair<Item, Boolean>? = synchronized(lock) {

@@ -1,5 +1,8 @@
 package id.v3d.app
 
+import kotlin.math.exp
+import kotlin.math.roundToInt
+
 internal data class LoadingMessage(val model: String, val line: String)
 
 private val queued = LoadingMessage("cat", "Antre dulu ya, kompornya cuma satu.")
@@ -28,13 +31,22 @@ internal fun loadingMessage(state: String, stage: String, elapsedMillis: Long): 
     else message.copy(line = lines[((slot / 2) % lines.size).toInt()])
 }
 
-private val order = listOf("frames", "poses", "masks", "mesh", "texture", "export")
+internal val sendingStates = setOf("uploading", "waiting", "waiting_turn", "waiting_network", "waiting_server")
 
-/** Place of this state among the seven steps, or null before the queue and after the work. */
-internal fun loadingStep(state: String, stage: String): Int? = when (state) {
-    "queued" -> 1
-    "running" -> order.indexOf(stage).takeIf { it >= 0 }?.plus(2)
+internal fun loadingPercent(state: String, sent: Long, total: Long, elapsedMillis: Long): Int? = when {
+    state == "queued" -> 30
+    state == "running" -> (99 - 69 * exp(-elapsedMillis.coerceAtLeast(0) / 45_000.0)).roundToInt()
+    state == "downloading" -> 99
+    state == "ready" -> 100
+    state in sendingStates -> if (sent > 0 && total > 0)
+        (30 * (sent.coerceIn(0, total).toDouble() / total)).toInt().coerceAtLeast(1) else 0
     else -> null
+}
+
+internal fun Item.progressAt(now: Long): Int? {
+    if (deleting) return null
+    val elapsed = if (processingSince > 0 && now >= processingSince) now - processingSince else 0
+    return loadingPercent(state, offset, total, elapsed)
 }
 
 /** The mascot standing in for an object that has no model yet. */
@@ -45,27 +57,19 @@ internal fun mascotFor(state: String, stage: String) = loadingMessage(state, sta
 }
 
 /** What a card in the collection says. Trouble names the next step. */
-internal fun cardLine(item: Item, modelReady: Boolean) = if (item.deleting) "Sedang dihapus" else when (item.state) {
+internal fun cardLine(item: Item, modelReady: Boolean, percent: Int? = null) = if (item.deleting) "Sedang dihapus" else when (item.state) {
     "ready" -> if (modelReady) "Siap dimainkan" else "Unduh lagi"
     "queued" -> if (item.ahead > 0) "Antre nomor ${item.ahead + 1}" else "Menunggu giliran"
-    "running" -> when (item.stage) {
-        "frames" -> "Memilih foto"
-        "poses" -> "Mencari posisi kamera"
-        "masks" -> "Memisahkan benda"
-        "mesh" -> "Membentuk model"
-        "texture" -> "Mewarnai"
-        "export" -> "Membungkus"
-        else -> "Sedang dibuat"
-    }
-    "uploading" -> if (item.total > 0) "Mengirim ${item.offset * 100 / item.total}%" else "Mengirim"
-    "waiting_turn" -> "Menunggu kiriman sebelumnya"
+    "running" -> percent?.let { "Sedang dibuat $it%" } ?: "Sedang dibuat"
+    "uploading" -> percent?.let { "Mengirim $it%" } ?: "Mengirim"
+    "waiting_turn" -> percent?.takeIf { it > 0 }?.let { "Mengirim $it%" } ?: "Menunggu kiriman sebelumnya"
     "downloading" -> "Mengunduh model"
     "failed" -> "Gagal, rekam ulang"
     "blocked", "unconfigured" -> "Belum bisa dikirim"
     "server_full" -> "Tempat penuh, dicoba lagi"
     "device_full" -> "Kosongkan ruang HP"
     "server_error" -> "Dicoba lagi otomatis"
-    else -> "Menunggu dikirim"
+    else -> percent?.takeIf { it > 0 }?.let { "Mengirim $it%" } ?: "Menunggu dikirim"
 }
 
 internal val notConnected = "Belum tersambung." to "Rekaman aman di HP dan dikirim otomatis nanti."

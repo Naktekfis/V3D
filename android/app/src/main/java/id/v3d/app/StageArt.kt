@@ -24,6 +24,11 @@ internal class StageArt(context: Context, private val plate: Int, private val ph
             field = value
             invalidate()
         }
+    var pictureScale = 1f
+        set(value) {
+            field = value
+            invalidate()
+        }
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val area = RectF()
     private val clip = android.graphics.Path()
@@ -46,12 +51,13 @@ internal class StageArt(context: Context, private val plate: Int, private val ph
         val scale = minOf((if (photo) 0.6f else 0.72f) * minOf(width.toFloat(), 1.3f * height) / image.width,
             room / image.height)
         val halfWidth = image.width * scale / 2
+        val scaledWidth = halfWidth * pictureScale
         val bottom = y + minOf(0.3f * halfWidth, 0.6f * deep)
         paint.color = Color.argb(70, 0, 0, 0)
         area.set(x - 1.12f * halfWidth, bottom - 0.62f * halfWidth, x + 1.12f * halfWidth, bottom + 0.12f * halfWidth)
         canvas.drawOval(area, paint)
         paint.color = Color.BLACK
-        area.set(x - halfWidth, bottom - image.height * scale, x + halfWidth, bottom)
+        area.set(x - scaledWidth, bottom - image.height * scale * pictureScale, x + scaledWidth, bottom)
         if (!photo) return canvas.drawBitmap(image, null, area, paint)
         val corner = 14 * resources.displayMetrics.density
         clip.rewind()

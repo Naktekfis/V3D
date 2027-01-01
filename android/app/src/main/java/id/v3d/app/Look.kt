@@ -1,5 +1,6 @@
 package id.v3d.app
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -11,9 +12,11 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.animation.OvershootInterpolator
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -133,6 +136,7 @@ internal class Look(private val context: Context) {
         setImageDrawable(icon(icon, tint))
         background = ripple(tint, null, 24)
         layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+        pressMotion(this)
         setOnClickListener { run() }
     }
 
@@ -151,6 +155,7 @@ internal class Look(private val context: Context) {
     fun quiet(label: String, run: () -> Unit) = button(label, null, theme.text, run)
 
     fun asButton(view: View) {
+        pressMotion(view)
         view.isFocusable = true
         view.accessibilityDelegate = object : View.AccessibilityDelegate() {
             override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
@@ -158,5 +163,32 @@ internal class Look(private val context: Context) {
                 info.className = android.widget.Button::class.java.name
             }
         }
+    }
+
+    private fun pressMotion(view: View) {
+        view.setOnTouchListener { target, event ->
+            if (ValueAnimator.areAnimatorsEnabled()) {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> target.animate().scaleX(0.97f).scaleY(0.97f)
+                        .setDuration(70).setInterpolator(null)
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> target.animate().scaleX(1f).scaleY(1f)
+                        .setDuration(220).setInterpolator(OvershootInterpolator(1.2f))
+                }
+            } else {
+                target.animate().cancel()
+                target.scaleX = 1f
+                target.scaleY = 1f
+            }
+            false
+        }
+        view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(view: View) = Unit
+
+            override fun onViewDetachedFromWindow(view: View) {
+                view.animate().cancel()
+                view.scaleX = 1f
+                view.scaleY = 1f
+            }
+        })
     }
 }

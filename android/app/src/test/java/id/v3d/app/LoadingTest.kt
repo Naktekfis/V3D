@@ -2,6 +2,8 @@ package id.v3d.app
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.json.JSONObject
 import org.junit.Test
 
 class LoadingTest {
@@ -62,12 +64,68 @@ class LoadingTest {
     }
 
     @Test
-    fun stepsCountFromTheQueueToTheExport() {
-        assertEquals(1, loadingStep("queued", ""))
-        assertEquals(listOf(2, 3, 4, 5, 6, 7),
-            listOf("frames", "poses", "masks", "mesh", "texture", "export").map { loadingStep("running", it) })
-        assertNull(loadingStep("running", "new_stage"))
-        assertNull(loadingStep("uploading", ""))
+    fun progressMovesFromZeroToReadyWithoutGoingBackwards() {
+        for (state in sendingStates) {
+            assertEquals(0, loadingPercent(state, 0, 100, 0))
+            assertEquals(1, loadingPercent(state, 1, 100, 0))
+            assertEquals(30, loadingPercent(state, 100, 100, 0))
+        }
+        val sending = (0L..100).map { checkNotNull(loadingPercent("uploading", it, 100, 0)) }
+        val queued = checkNotNull(loadingPercent("queued", 0, 0, 0))
+        val running = (0L..600).map { checkNotNull(loadingPercent("running", 0, 0, it * 1000)) }
+        val download = checkNotNull(loadingPercent("downloading", 0, 0, 0))
+        val ready = checkNotNull(loadingPercent("ready", 0, 0, 0))
+        val values = sending + queued + running + download + ready
+        assertTrue(values.zipWithNext().all { (before, after) -> before <= after })
+        assertEquals(30, queued)
+        assertEquals(30, running.first())
+        assertTrue(running[60] in 75..85)
+        assertTrue(running[120] in 90..97)
+        assertEquals(99, running[240])
+        assertEquals(99, running.last())
+        assertEquals(99, download)
+        assertEquals(100, ready)
+        assertTrue(values.dropLast(1).none { it == 100 })
+    }
+
+    @Test
+    fun troubleNeverShowsProgressEvenWithBytesOrAnOldStart() {
+        val item = Item("a", "Gelas", "video", "detail", listOf(100), 0, offset = 80, processingSince = 1000)
+        for (state in listOf("failed", "blocked", "server_full", "device_full", "server_error", "unconfigured", "deleting")) {
+            assertNull(state, item.copy(state = state).progressAt(180_000))
+        }
+        assertNull(item.copy(state = "running", deleting = true).progressAt(180_000))
+    }
+
+    @Test
+    fun anUnknownStartOrClockSetBackUsesZeroElapsedTime() {
+        val item = Item("a", "Gelas", "video", "detail", listOf(100), 0, state = "running")
+        assertEquals(30, item.progressAt(180_000))
+        assertEquals(30, item.copy(processingSince = 180_000).progressAt(120_000))
+        assertTrue(checkNotNull(item.copy(processingSince = 120_000).progressAt(180_000)) > 30)
+    }
+
+    @Test
+    fun runningStartSurvivesStageChangesAndStorageAndClearsOnResend() {
+        val legacy = JSONObject("""{"id":"a","name":"Gelas","type":"video","preset":"detail","sizes":[100],"created":1}""")
+        assertEquals(0L, Item.from(legacy).processingSince)
+        val running = Item.from(legacy).withSyncState("running", 1000).copy(stage = "frames")
+        val nextStage = running.withSyncState("running", 8000).copy(stage = "mesh")
+        assertEquals(1000L, Item.from(nextStage.json()).processingSince)
+        val interrupted = nextStage.withSyncState("waiting_network", 9000).withSyncState("running", 10_000)
+        assertEquals(1000L, interrupted.processingSince)
+        val resent = interrupted.withSyncState("uploading", 11_000)
+        assertEquals(0L, resent.processingSince)
+        assertEquals(12_000L, resent.withSyncState("running", 12_000).processingSince)
+    }
+
+    @Test
+    fun cardsShareThePercentageAndOmitTheStage() {
+        val item = Item("a", "Gelas", "video", "detail", listOf(100), 0, state = "uploading", offset = 40)
+        assertEquals("Mengirim 12%", cardLine(item, false, item.progressAt(0)))
+        assertEquals("Mengirim 0%", cardLine(item.copy(offset = 0), false, 0))
+        assertEquals("Mengirim 12%", cardLine(item.copy(state = "waiting_turn"), false, 12))
+        assertEquals("Sedang dibuat 82%", cardLine(item.copy(state = "running", stage = "mesh"), false, 82))
     }
 
     @Test

@@ -22,12 +22,14 @@ import android.view.accessibility.AccessibilityNodeInfo
  */
 internal class ModelView(
     context: Context, private var stage: Stage, private val hopping: Boolean,
-    @Volatile private var load: () -> Glb, private val opening: Boolean = false, private val editing: Boolean = false, private val issue: () -> Unit
+    @Volatile private var load: () -> Glb, private val opening: Boolean = false, private val editing: Boolean = false,
+    private var arriving: Boolean = false, private val issue: () -> Unit
 ) : TextureView(context), TextureView.SurfaceTextureListener {
     val animated = ValueAnimator.areAnimatorsEnabled()
     var onZoom: (Boolean) -> Unit = {}
     /** Replaces the hop of a tap. */
     var onTap: (() -> Unit)? = null
+    var onFirstFrame: (() -> Unit)? = null
     var touched = 0L
         private set
     private val motion = if (opening) Motion(animated, false, 0.4f, 40f) else Motion(animated, hopping).apply { if (editing && spinning) toggleSpin() }
@@ -36,6 +38,7 @@ internal class ModelView(
     private var resumed = false
     private var failures = 0
     private var enlarged = false
+    private var ringVisible = hopping
 
     init {
         surfaceTextureListener = this
@@ -77,6 +80,11 @@ internal class ModelView(
     }
 
     fun fill(part: Float) = change { fill(part) }
+    fun showProgress(percent: Int?) = change {
+        ringVisible = percent != null
+        fill((percent ?: 0) / 100f, immediate = true)
+    }
+
     fun toggleSpin() = change { toggleSpin() }
 
     fun hop() {
@@ -171,7 +179,10 @@ internal class ModelView(
         return true
     }
 
-    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+        onFirstFrame?.invoke()
+        onFirstFrame = null
+    }
 
     private fun start(surface: SurfaceTexture) {
         if (resumed && failures < 2 && frames == null && width > 0 && height > 0) frames = Frames(surface, width, height)
@@ -209,6 +220,10 @@ internal class ModelView(
                     val renderer = StageRenderer().also { renderer = it }
                     draw() // the empty stage shows at once, a large model takes a moment
                     renderer.load(load())
+                    if (!closed && arriving) {
+                        arriving = false
+                        motion.arrive()
+                    }
                     previous = 0
                     schedule()
                 }
@@ -260,7 +275,7 @@ internal class ModelView(
             val pause = advance()
             checkNotNull(renderer).run {
                 this.light = this@ModelView.light
-                val ring = motion.ring.takeIf { hopping || opening && it > 0 }
+                val ring = motion.ring.takeIf { ringVisible || opening && it > 0 }
                 draw(width, height, stage, motion, if (hopping || opening) 0.74f else if (width > height) 0.84f else 1f, ring, steady = opening)
                 picture?.let {
                     picture = null

@@ -1,6 +1,9 @@
 package id.v3d.app
 
 import android.Manifest
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Dialog
 import android.app.NotificationManager
@@ -18,6 +21,8 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Paint
+import android.graphics.drawable.ClipDrawable
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.media.MediaMetadataRetriever
@@ -37,6 +42,10 @@ import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
+import android.view.animation.Interpolator
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -76,6 +85,12 @@ class MainActivity : Activity() {
     private val io = Executors.newSingleThreadExecutor()
     private var active = false
     private var page = "home"
+    private var pageContent: View? = null
+    private var backwards = false
+    private val pageAnimations = mutableSetOf<ValueAnimator>()
+    private val shownProgress = mutableMapOf<String, Int>()
+    private var waitingVisible = false
+    private var readyAction: Runnable? = null
     private var selected: String? = null
     private var sheet: Sheet? = null
     private var arrange: (wide: Boolean) -> Unit = {}
@@ -179,6 +194,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         active = false
+        stopPageMotion()
         capture?.pause()
         model?.pause()
         main.removeCallbacks(refresh)
@@ -186,6 +202,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        stopPageMotion()
         printSheet?.dismiss()
         cancelModelWork()
         tidyPreview?.cancel(true)
@@ -226,10 +243,15 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         when (page) {
             "capture" -> leaveCapture()
-            "tidy" -> leaveTidy?.invoke { selected?.let(::openItem) }
+            "tidy" -> leaveTidy?.invoke { goBack { selected?.let(::openItem) } }
             "home", "opening" -> super.onBackPressed()
-            else -> showHome()
+            else -> goBack(::showHome)
         }
+    }
+
+    private fun goBack(show: () -> Unit) {
+        backwards = true
+        try { show() } finally { backwards = false }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -258,12 +280,17 @@ class MainActivity : Activity() {
 
     /** Clears the previous page. [inset] places the new one between the system bars; by default everything moves in. */
     private fun open(
-        screen: String, fill: Int, darkIcons: Boolean, content: View, inset: (Insets) -> Unit = { bars ->
+        screen: String, fill: Int, darkIcons: Boolean, content: View, transition: Boolean = true,
+        inset: (Insets) -> Unit = { bars ->
             content.setPadding(bars.left, bars.top, bars.right, bars.bottom)
         }
     ) {
         sheet?.dismiss()
+        val slide = transition && active && pageContent != null &&
+            screen != "capture" && page != "capture" && screen != "opening" && page != "opening" &&
+            ValueAnimator.areAnimatorsEnabled()
         page = screen
+        pageContent = content
         if (page == "capture") window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -280,7 +307,13 @@ class MainActivity : Activity() {
             inset(Insets.max(bars, keyboard))
             insets
         }
+        if (slide) {
+            content.alpha = 0f
+            content.translationX = (if (backwards) -dp(12) else dp(12)).toFloat()
+        }
         setContentView(root)
+        if (slide) content.animate().alpha(1f).translationX(0f).setDuration(180)
+            .setInterpolator(DecelerateInterpolator()).start()
         ViewCompat.requestApplyInsets(root)
         arrange(wide)
         update()
@@ -289,6 +322,7 @@ class MainActivity : Activity() {
 
     /** Forgets the page on screen; every page calls this before it builds its views. */
     private fun leave() {
+        stopPageMotion()
         printSheet?.dismiss()
         printSheet = null
         cancelModelWork()
@@ -308,6 +342,36 @@ class MainActivity : Activity() {
         selected = null
         arrange = {}
         update = {}
+    }
+
+    private fun stopPageMotion() {
+        pageContent?.let { view ->
+            readyAction?.let(view::removeCallbacks)
+            view.animate().cancel()
+            view.alpha = 1f
+            view.translationX = 0f
+        }
+        readyAction = null
+        waitingVisible = false
+        pageAnimations.toList().forEach { it.cancel() }
+    }
+
+    private fun animateOnPage(
+        duration: Long, easing: Interpolator = DecelerateInterpolator(), draw: (Float) -> Unit
+    ): ValueAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+        this.duration = duration
+        interpolator = easing
+        addUpdateListener { draw(it.animatedValue as Float) }
+        addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationCancel(animation: Animator) { draw(1f) }
+            override fun onAnimationEnd(animation: Animator) { pageAnimations.remove(animation) }
+        })
+        pageAnimations.add(this)
+        start()
+    }
+
+    private fun visiblePercent(item: Item): Int? = item.progressAt(System.currentTimeMillis())?.let {
+        maxOf(it, shownProgress[item.id] ?: 0).also { percent -> shownProgress[item.id] = percent }
     }
 
     private fun header(title: String, tint: Int, vararg end: View): LinearLayout = look.row().apply {
@@ -561,7 +625,7 @@ class MainActivity : Activity() {
             addView(columns)
         }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         var shown = ""
-        val cards = mutableMapOf<String, (Item) -> Unit>()
+        val cards = mutableMapOf<String, (Item, Boolean) -> Unit>()
         update = {
             val items = store.all()
             val count = maxOf(2, resources.configuration.screenWidthDp / 220)
@@ -583,46 +647,78 @@ class MainActivity : Activity() {
                             })
                     }
                 }
-                items.forEach { cards[it.id]?.invoke(it) }
+                val connected = items.none { it.state in sendingStates } ||
+                    permittedNetwork(this, Settings.read(this).mobile) != null
+                items.forEach { cards[it.id]?.invoke(it, connected) }
             }
         }
         arrange = { update() }
     }
 
-    private fun card(item: Item, tall: Boolean): Pair<View, (Item) -> Unit> {
+    private fun card(item: Item, tall: Boolean): Pair<View, (Item, Boolean) -> Unit> {
         val stage = stageOf(item)
-        val line = look.text("", 13, stage.text)
+        val line = look.text("", 13, stage.text).apply { fontFeatureSettings = "tnum" }
         val art = StageArt(this, stage.plate)
-        val card = column().apply {
+        val fill = ClipDrawable(ColorDrawable(stage.text), Gravity.START, ClipDrawable.HORIZONTAL)
+        var pictureMotion: ValueAnimator? = null
+        val card = FrameLayout(this).apply {
             background = look.shape(stage.wall, 22)
             foreground = look.ripple(stage.text, null, 22)
             clipToOutline = true
             addView(column().apply {
-                setPadding(dp(14), dp(11), dp(14), 0)
-                addView(look.text(item.name, 16, stage.text, 700).apply {
-                    maxLines = 2
-                    ellipsize = TextUtils.TruncateAt.END
+                addView(column().apply {
+                    setPadding(dp(14), dp(11), dp(14), 0)
+                    addView(look.text(item.name, 16, stage.text, 700).apply {
+                        maxLines = 2
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    addView(line)
                 })
-                addView(line)
-            })
-            addView(art, LinearLayout.LayoutParams(MATCH_PARENT, dp(if (tall) 244 else 152)))
+                addView(art, LinearLayout.LayoutParams(MATCH_PARENT, dp(if (tall) 244 else 152)))
+            }, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(View(context).apply {
+                background = fill
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, FrameLayout.LayoutParams(MATCH_PARENT, dp(2), Gravity.BOTTOM))
             look.asButton(this)
             setOnClickListener { openItem(item.id) }
         }
+        card.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(view: View) = Unit
+            override fun onViewDetachedFromWindow(view: View) { pictureMotion?.cancel() }
+        })
         var picture = ""
-        return card to { now ->
+        var showingMascot = false
+        return card to { now, connected ->
             val ready = now.state == "ready" && !now.deleting && validModel(now)
-            val words = if (!now.deleting && now.state == "waiting_turn" &&
-                permittedNetwork(this, Settings.read(this).mobile) == null
-            ) notConnected.first else cardLine(now, ready)
+            val percent = if (now.state == "ready") null else visiblePercent(now)
+            val words = when {
+                !now.deleting && now.state == "waiting_turn" && !connected -> notConnected.first
+                else -> cardLine(now, ready, percent.takeIf { connected || now.state !in sendingStates })
+            }
             if (line.text.toString() != words) {
                 line.text = words
                 card.contentDescription = "${now.name}, $words"
             }
+            fill.level = (percent ?: 0) * 100
             val wanted = if (ready) "${now.id}:${now.displayedFile}" else mascotFor(now.state, now.stage)
             if (picture != wanted) {
                 picture = wanted
-                val show = { image: Bitmap -> if (picture == wanted) art.picture = image }
+                val finished = ready
+                val show = show@{ image: Bitmap ->
+                    if (picture != wanted) return@show
+                    val pop = finished && showingMascot && active && art.isAttachedToWindow &&
+                        ValueAnimator.areAnimatorsEnabled()
+                    showingMascot = !finished
+                    art.picture = image
+                    pictureMotion?.cancel()
+                    art.pictureScale = 1f
+                    if (pop) {
+                        pictureMotion = animateOnPage(260, OvershootInterpolator(1.4f)) { part ->
+                            art.pictureScale = 0.85f + 0.15f * part
+                        }
+                    }
+                }
                 if (ready) {
                     if (!store.requestSprite(now) { sprites.item(now.id, show) }) picture = ""
                 } else sprites.mascot(wanted, show)
@@ -908,25 +1004,73 @@ class MainActivity : Activity() {
         body.addView(header(first.name, stage.text,
             look.iconButton(Icon.MORE, "Pilihan lain", stage.text) { store.item(first.id)?.let(::showMenu) }))
         val place = FrameLayout(this)
+        var percent: Int? = null
+        val number = look.text("", 58, stage.text, 800).apply {
+            gravity = Gravity.CENTER
+            setLines(1)
+            fontFeatureSettings = "tnum"
+            accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = ProgressBar::class.java.name
+                    percent?.let {
+                        @Suppress("DEPRECATION")
+                        info.rangeInfo = AccessibilityNodeInfo.RangeInfo.obtain(
+                            AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_PERCENT, 0f, 1f, it / 100f)
+                    }
+                }
+            }
+        }
         val line = look.text("", 23, stage.text, 800).apply {
             gravity = Gravity.CENTER
             minLines = 2
+        }
+        val previousLine = look.text("", 23, stage.text, 800).apply {
+            gravity = Gravity.CENTER
+            visibility = View.INVISIBLE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        val caption = FrameLayout(this).apply {
+            addView(line, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(previousLine, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
         val status = look.text("", 16, stage.text).apply { gravity = Gravity.CENTER }
         val controls = column()
         split(body, place, column().apply {
             gravity = Gravity.CENTER
             setPadding(dp(24), dp(4), dp(24), dp(24))
-            addView(line, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(number, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(caption, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(status, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
             addView(controls, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         })
+        fun render(value: Int?) {
+            percent = value
+            number.visibility = if (value == null) View.GONE else View.VISIBLE
+            val text = value?.let { "$it%" }.orEmpty()
+            if (number.text.toString() != text) number.text = text
+        }
+        var lineMotion: ValueAnimator? = null
         var shown = ""
         var figure = ""
         var since = SystemClock.elapsedRealtime()
         update = update@{
             val item = store.item(first.id) ?: return@update showHome()
-            if (item.state == "ready" && !item.deleting && validModel(item)) return@update showModel(item)
+            if (item.state == "ready" && !item.deleting && validModel(item)) {
+                if (readyAction != null) return@update
+                if (!waitingVisible) return@update showModel(item, transition = false)
+                render(100)
+                model?.showProgress(100)
+                if (!ValueAnimator.areAnimatorsEnabled()) return@update showModel(item, arriving = true)
+                val next = Runnable {
+                    readyAction = null
+                    if (active && pageContent === body) showModel(item, arriving = true)
+                }
+                readyAction = next
+                body.postOnAnimationDelayed(next, 24)
+                return@update
+            }
+            waitingVisible = active
             val signature = "${item.state}:${item.stage}:${item.deleting}"
             if (signature != shown) {
                 shown = signature
@@ -936,37 +1080,49 @@ class MainActivity : Activity() {
                     (layoutParams as LinearLayout.LayoutParams).topMargin = dp(18)
                 }) }
             }
-            val wanted = mascotFor(item.state, item.stage)
-            if (wanted != figure) {
+            val value = if (item.state == "ready") null else visiblePercent(item)
+            val wanted = mascotFor(if (item.deleting) "failed" else item.state, item.stage)
+            val changed = wanted != figure
+            if (changed) {
                 figure = wanted
                 model?.pause()
                 place.removeAllViews()
-                model = mascot(wanted, stage).also {
-                    place.addView(it)
-                    if (active) it.resume()
+                model = mascot(wanted, stage).also { place.addView(it) }
+            }
+            if (changed || percent != value) model?.showProgress(value)
+            if (changed && active) model?.resume()
+            render(value)
+            val (title, detail) = story(item, SystemClock.elapsedRealtime() - since)
+            caption.visibility = if (title.isEmpty()) View.GONE else View.VISIBLE
+            if (line.text.toString() != title) {
+                val outgoing = line.text
+                lineMotion?.cancel()
+                line.text = title
+                if (!item.deleting && (item.state == "queued" || item.state == "running") && outgoing.isNotEmpty() &&
+                    active && ValueAnimator.areAnimatorsEnabled()
+                ) {
+                    previousLine.text = outgoing
+                    previousLine.visibility = View.VISIBLE
+                    line.alpha = 0f
+                    lineMotion = animateOnPage(180) { part ->
+                        line.alpha = part
+                        previousLine.alpha = 1f - part
+                        if (part == 1f) previousLine.visibility = View.INVISIBLE
+                    }
                 }
             }
-            val step = loadingStep(item.state, item.stage)
-            model?.fill(when {
-                step != null -> step / STEPS.toFloat()
-                item.state == "running" || item.state == "downloading" -> 1f
-                item.state == "uploading" || item.state.startsWith("waiting") -> item.offset.toFloat() / item.total.coerceAtLeast(1)
-                else -> 0f // stopped: a filled ring would look like success
-            })
-            val (title, detail) = story(item, step, SystemClock.elapsedRealtime() - since)
-            if (line.text.toString() != title) line.text = title
             if (status.text.toString() != detail) status.text = detail
         }
         open("detail", stage.wall, true, body)
     }
 
     private fun nextStep(item: Item): Pair<String, () -> Unit>? = when {
+        item.deleting -> null
         item.state in listOf("blocked", "unconfigured") -> "Coba lagi" to {
             store.change(item.id) { it.copy(state = "waiting", message = "") }
             SyncWorker.schedule(this, item.id, replace = true)
             update()
         }
-        item.deleting -> null
         item.state in listOf("failed", "server_error", "server_full") -> "Rekam ulang" to { openCamera(item.type) }
         item.state == "ready" -> "Unduh lagi" to {
             store.change(item.id) { it.copy(state = "waiting", modelBytes = 0, tidy = null, tidyFile = "", tidiedSize = emptyList(), better = null) }
@@ -977,22 +1133,30 @@ class MainActivity : Activity() {
     }
 
     /** Title and detail for an object without a playable model. */
-    private fun story(item: Item, step: Int?, waited: Long): Pair<String, String> {
-        val settings = Settings.read(this)
-        val offline = item.state.startsWith("waiting") || item.state == "uploading"
+    private fun story(item: Item, waited: Long): Pair<String, String> {
+        if (item.deleting) return "Sedang dihapus" to plain(item.message, "Benda ini hilang sendiri begitu HP tersambung.")
+        loadingMessage(item.state, item.stage, waited)?.let { joke ->
+            val detail = if (item.state == "queued") when {
+                item.ahead > 0 -> "${item.ahead} benda lagi sebelum giliranmu"
+                item.ahead == 0 -> "Giliranmu berikutnya."
+                else -> "Menunggu giliran."
+            } else if (readyNotificationsAllowed(this)) "Boleh ditinggal. Nanti dikabari kalau sudah jadi."
+            else "Boleh ditinggal. Nanti lihat lagi di sini."
+            return joke.line to detail
+        }
+        if (item.state in sendingStates) {
+            val mobile = Settings.read(this).mobile
+            return when {
+                permittedNetwork(this, mobile) == null -> withoutNetwork(mobile)
+                item.state == "uploading" || item.offset in 1 until item.total ->
+                    "" to "Mengirim rekaman. Jangan matikan internet dulu."
+                item.state == "waiting_turn" -> "Menunggu giliran dikirim" to
+                    "Video sebelumnya masih dikirim. Yang ini menyusul sendiri."
+                else -> "Menunggu dikirim" to "Rekaman tersimpan di HP."
+            }
+        }
         return when {
-            item.deleting -> "Sedang dihapus" to plain(item.message, "Benda ini hilang sendiri begitu HP tersambung.")
-            step != null || item.state == "running" -> checkNotNull(loadingMessage(item.state, item.stage, waited)).line to
-                listOfNotNull(step?.let { "Langkah $it dari $STEPS" } ?: "Sedang dibuat",
-                    if (item.ahead > 0) "${item.ahead} benda lagi sebelum giliranmu" else null).joinToString(" · ")
-            item.state == "blocked" || item.state == "unconfigured" ->
-                notAllowed
-            offline && permittedNetwork(this, settings.mobile) == null -> withoutNetwork(settings.mobile)
-            item.state == "waiting_turn" -> "Menunggu giliran dikirim" to
-                "Video sebelumnya masih dikirim. Yang ini menyusul sendiri."
-            item.state == "uploading" -> "Mengirim rekaman" to
-                "${item.offset * 100 / item.total.coerceAtLeast(1)}% dari ${size(item.total)}"
-            offline -> notConnected
+            item.state == "blocked" || item.state == "unconfigured" -> notAllowed
             item.state == "downloading" -> "Modelnya sudah jadi" to "Sedang diunduh ke HP."
             item.state == "ready" -> "Modelnya perlu diunduh lagi" to "Berkas di HP tidak lengkap."
             item.state == "failed" -> "Belum berhasil jadi model" to plain(item.message, "Coba rekam ulang, pelan dan di tempat terang.")
@@ -1005,13 +1169,24 @@ class MainActivity : Activity() {
     private fun withoutNetwork(mobile: Boolean) = if (mobile) notConnected else
         notConnected.first to "${notConnected.second} Sambungkan WiFi atau izinkan data seluler di Pengaturan."
 
-    private fun showModel(first: Item) {
+    private fun showModel(first: Item, arriving: Boolean = false, transition: Boolean = !arriving) {
+        // The old stage stays in view while the new one starts, otherwise the plate blinks.
+        val last = model?.takeIf { arriving }?.let { old ->
+            val top = IntArray(2).also(old::getLocationInWindow)[1]
+            old.bitmap?.let { picture ->
+                ImageView(this).apply {
+                    setImageBitmap(picture)
+                    scaleType = ImageView.ScaleType.FIT_START
+                    translationY = top.toFloat()
+                }
+            }
+        }
         leave()
         selected = first.id
         getSystemService(NotificationManager::class.java).cancel(first.id.hashCode())
         val item = first
         val body = LinearLayout(this)
-        val display = ModelView(this, stageOf(item), hopping = false, { Glb(store.model(item)) }) {
+        val display = ModelView(this, stageOf(item), hopping = false, { Glb(store.model(item)) }, arriving = arriving) {
             ask("Model tidak bisa dibuka", "Berkasnya mungkin rusak. Coba unduh lagi.",
                 Choice("Unduh lagi", Choice.Kind.MAIN) {
                     store.change(item.id) { it.copy(state = "waiting", modelBytes = 0, tidy = null, tidyFile = "", tidiedSize = emptyList(), better = null) }
@@ -1022,6 +1197,8 @@ class MainActivity : Activity() {
         model = display
         val bar = FrameLayout(this)
         val place = FrameLayout(this).apply {
+            last?.let { addView(it, FrameLayout.LayoutParams(it.drawable.intrinsicWidth, it.drawable.intrinsicHeight)) }
+            display.onFirstFrame = { last?.visibility = View.GONE }
             addView(display)
             addView(bar, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
@@ -1132,11 +1309,12 @@ class MainActivity : Activity() {
             version.visibility = if (line.isEmpty()) View.GONE else View.VISIBLE
             use.visibility = if (better) View.VISIBLE else View.GONE
         }
-        open("model", theme.background, true, body) {
+        open("model", stageOf(item).wall, true, body, transition) {
             bars = it
             arrange(wide)
         }
         WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightNavigationBars = !look.dark
+        if (arriving) display.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
     }
 
     private fun measureOf(item: Item): Measure? = Measure.of(item.metrics)?.let { measure ->
@@ -1148,7 +1326,7 @@ class MainActivity : Activity() {
         val current = store.item(shown.id) ?: return
         fun apply() {
             try {
-                store.useBetter(shown.id)?.let(::showModel)
+                store.useBetter(shown.id)?.let { showModel(it, arriving = true) }
             } catch (_: IOException) {
                 tell("Versi baru belum bisa dipakai", "Coba lagi sebentar lagi.")
             }
@@ -1859,7 +2037,6 @@ class MainActivity : Activity() {
         const val STICKER_REQUEST = 12
         const val VIDEO_MODE = 102
         const val PHOTO_MODE = 103
-        const val STEPS = 7
         const val SWAP = 2500L
         const val WINDOW_CONFIGURATION = 0x20000000 // hidden CONFIG_WINDOW_CONFIGURATION, set on every rotation
         // Not "waiting_turn": the finished upload wakes it, and replacing it here could cancel its start.

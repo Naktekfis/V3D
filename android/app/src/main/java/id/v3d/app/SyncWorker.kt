@@ -239,22 +239,20 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
                      ahead: Int = -1) {
         store.change(item.id) {
             if (it.state == "ready" && !it.deleting) it
-            else it.copy(state = state, message = message, stage = stage, offset = offset ?: it.offset, ahead = ahead)
+            else it.withSyncState(state, System.currentTimeMillis())
+                .copy(message = message, stage = stage, offset = offset ?: it.offset, ahead = ahead)
         }
     }
 
     private fun notifyReady(item: Item) {
         val context = applicationContext
-        if (Build.VERSION.SDK_INT >= 33 &&
-            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) return
-        val channelId = "models"
+        if (!readyNotificationsAllowed(context)) return
         val notifications = context.getSystemService(NotificationManager::class.java)
-        notifications.createNotificationChannel(NotificationChannel(channelId, "Model siap", NotificationManager.IMPORTANCE_DEFAULT))
+        notifications.createNotificationChannel(NotificationChannel(READY_CHANNEL, "Model siap", NotificationManager.IMPORTANCE_DEFAULT))
         val intent = Intent(context, MainActivity::class.java).putExtra("openModel", item.id)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val target = PendingIntent.getActivity(context, item.id.hashCode(), intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        notifications.notify(item.id.hashCode(), Notification.Builder(context, channelId)
+        notifications.notify(item.id.hashCode(), Notification.Builder(context, READY_CHANNEL)
             .setSmallIcon(R.drawable.ic_ready)
             .setContentTitle("Model siap")
             .setContentText(item.name)
@@ -285,6 +283,17 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
 private const val CHUNK_BYTES = 4 * 1024 * 1024
 private const val RETRY_SECONDS = 15L
 private class StorageFull : IOException()
+
+private const val READY_CHANNEL = "models"
+
+internal fun readyNotificationsAllowed(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT >= 33 &&
+        context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+    ) return false
+    val manager = context.getSystemService(NotificationManager::class.java)
+    return manager.areNotificationsEnabled() &&
+        manager.getNotificationChannel(READY_CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
+}
 
 internal fun nextUpload(items: List<Item>, releasedId: String): Item? =
     items.asSequence()

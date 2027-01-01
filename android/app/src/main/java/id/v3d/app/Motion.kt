@@ -110,9 +110,9 @@ internal class Motion(
         settleIfStill()
     }
 
-    fun fill(part: Float) {
+    fun fill(part: Float, immediate: Boolean = false) {
         filling.goal = part.coerceIn(0f, 1f)
-        if (!animated) filling.jump(filling.goal)
+        if (immediate || !animated) filling.jump(filling.goal)
     }
 
     fun jump() {
